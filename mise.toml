@@ -32,3 +32,28 @@ run = "docker compose down"
 [tasks.migrate]
 description = "Apply database migrations"
 run = "go run ./cmd/importer migrate"
+
+[tasks.download-mb]
+description = "Download latest MusicBrainz JSON dumps into ./data/mb"
+run = """
+mkdir -p data/mb
+LATEST=$(curl -fsSL https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/LATEST)
+echo "Downloading MusicBrainz JSON dumps (${LATEST})..."
+for f in artist.tar.xz recording.tar.xz release.tar.xz; do
+  curl -fL -C - -o "data/mb/${f}" "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps/${LATEST}/${f}"
+done
+"""
+
+[tasks.import-mb]
+description = "Bulk import MusicBrainz JSON dumps via Docker importer"
+run = """
+docker compose --profile import run --rm importer mb \
+  --bulk \
+  --artist /data/mb/artist.tar.xz \
+  --release /data/mb/release.tar.xz \
+  --recording /data/mb/recording.tar.xz
+"""
+
+[tasks.import-acoustid]
+description = "Import AcoustID daily .jsonl.gz files from ./data/acoustid and sync fpindex"
+run = "docker compose --profile import run --rm importer acoustid --dir /data/acoustid"

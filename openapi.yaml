@@ -131,6 +131,10 @@ components:
         isrc:
           type: string
           description: Existing ISRC tag if present (e.g. `USRB40300025`).
+        recordingMbid:
+          type: string
+          format: uuid
+          description: Existing MusicBrainz Recording MBID tag if present, for validation and enrichment.
         fingerprint:
           type: string
           description: Optional Chromaprint fingerprint string from `fpcalc -json`.
@@ -150,6 +154,10 @@ components:
         upc:
           type: string
           description: Barcode / UPC / EAN if present in file tags.
+        releaseMbid:
+          type: string
+          format: uuid
+          description: Existing MusicBrainz Release MBID tag if present, for validation and enrichment.
         tracks:
           type: array
           minItems: 1

@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/nchapman/tacet-resolver/internal/chromaprint"
 	"github.com/nchapman/tacet-resolver/internal/normalize"
@@ -57,8 +58,15 @@ func (e *Engine) ResolveAlbum(ctx context.Context, req AlbumResolveRequest) (Alb
 		}
 	}
 	upcMatched := make(map[string]bool)
+	mbidMatched := make(map[string]bool)
 
-	// 1. UPC / Barcode signal (highest priority)
+	// 0. Direct Release MBID signal (highest priority when caller already has MBID tags)
+	if reqMBID := strings.TrimSpace(req.ReleaseMBID); isValidUUID(reqMBID) {
+		addCandidate(reqMBID)
+		mbidMatched[reqMBID] = true
+	}
+
+	// 1. UPC / Barcode signal
 	if variants := normalize.BarcodeVariants(req.UPC); len(variants) > 0 {
 		ids, err := e.store.FindReleaseMBIDsByBarcodes(ctx, variants, 20)
 		if err != nil {
@@ -92,6 +100,18 @@ func (e *Engine) ResolveAlbum(ctx context.Context, req AlbumResolveRequest) (Alb
 	seenRec := make(map[string]bool)
 	for _, recIDs := range isrcRecordings {
 		for _, id := range recIDs {
+			if !seenRec[id] {
+				seenRec[id] = true
+				anchorRecordingIDs = append(anchorRecordingIDs, id)
+			}
+		}
+	}
+
+	// Track direct Recording MBID hints
+	inputRecMBIDByIdx := make(map[int]string)
+	for _, tr := range req.Tracks {
+		if id := strings.TrimSpace(tr.RecordingMBID); isValidUUID(id) {
+			inputRecMBIDByIdx[tr.Index] = id
 			if !seenRec[id] {
 				seenRec[id] = true
 				anchorRecordingIDs = append(anchorRecordingIDs, id)
@@ -178,7 +198,7 @@ func (e *Engine) ResolveAlbum(ctx context.Context, req AlbumResolveRequest) (Alb
 	// Score every candidate release and pick the best one.
 	var best *scoredAlbum
 	for i := range releases {
-		cand := scoreAlbumCandidate(req, albumArtist, releases[i], upcMatched[releases[i].MBID], inputISRCByIdx, isrcRecordings, fpScoresByIdx)
+		cand := scoreAlbumCandidate(req, albumArtist, releases[i], mbidMatched[releases[i].MBID], upcMatched[releases[i].MBID], inputRecMBIDByIdx, inputISRCByIdx, isrcRecordings, fpScoresByIdx)
 		if best == nil || cand.sortKey > best.sortKey {
 			best = &cand
 		}
@@ -281,12 +301,51 @@ func (e *Engine) ResolveTracks(ctx context.Context, req TrackBatchResolveRequest
 		return TrackBatchResolveResponse{}, err
 	}
 
+	// Resolve tracks concurrently with bounded parallelism while preserving 1-to-1 order.
+	const maxWorkers = 8
+	sem := make(chan struct{}, maxWorkers)
+	var (
+		wg       sync.WaitGroup
+		firstErr error
+		errMu    sync.Mutex
+	)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	for i, input := range req.Tracks {
-		res, err := e.resolveSingleTrack(ctx, input, isrcMap)
-		if err != nil {
-			return TrackBatchResolveResponse{}, err
-		}
-		results[i] = res
+		wg.Add(1)
+		go func(idx int, in TrackInput) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = ctx.Err()
+				}
+				errMu.Unlock()
+				return
+			}
+			res, err := e.resolveSingleTrack(ctx, in, isrcMap)
+			if err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				errMu.Unlock()
+				return
+			}
+			results[idx] = res
+		}(i, input)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return TrackBatchResolveResponse{}, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return TrackBatchResolveResponse{}, err
 	}
 
 	return TrackBatchResolveResponse{Tracks: results}, nil
@@ -294,11 +353,18 @@ func (e *Engine) ResolveTracks(ctx context.Context, req TrackBatchResolveRequest
 
 func (e *Engine) resolveSingleTrack(ctx context.Context, input TrackInput, isrcMap map[string][]string) (ResolvedTrack, error) {
 	candidatesByID := make(map[string]RecordingRecord)
+	mbidHits := make(map[string]bool)
 	isrcHits := make(map[string]bool)
 	var fpHits map[string]float64
 
 	var directIDs []string
 	seenID := make(map[string]bool)
+
+	if recID := strings.TrimSpace(input.RecordingMBID); isValidUUID(recID) {
+		mbidHits[recID] = true
+		seenID[recID] = true
+		directIDs = append(directIDs, recID)
+	}
 
 	if normISRC := normalize.ISRC(input.ISRC); normISRC != "" {
 		for _, recID := range isrcMap[normISRC] {
@@ -342,7 +408,11 @@ func (e *Engine) resolveSingleTrack(ctx context.Context, input TrackInput, isrcM
 	normArtist := normalize.Text(input.Artist)
 	normTitle := normalize.Text(input.Title)
 	if normTitle != "" {
-		metaRecs, err := e.store.SearchRecordingsByMetadata(ctx, normArtist, normTitle, maxCandidateRecordings)
+		durMs := 0
+		if input.DurationSec != nil && *input.DurationSec > 0 {
+			durMs = int(math.Round(*input.DurationSec * 1000))
+		}
+		metaRecs, err := e.store.SearchRecordingsByMetadata(ctx, normArtist, normTitle, durMs, maxCandidateRecordings)
 		if err != nil {
 			return ResolvedTrack{}, err
 		}
@@ -365,7 +435,7 @@ func (e *Engine) resolveSingleTrack(ctx context.Context, input TrackInput, isrcM
 	var bestSources []MatchSource
 
 	for _, rec := range candidatesByID {
-		score, sortKey, sources := scoreStandaloneRecording(input, rec, isrcHits[rec.MBID], fpHits[rec.MBID])
+		score, sortKey, sources := scoreStandaloneRecording(input, rec, mbidHits[rec.MBID], isrcHits[rec.MBID], fpHits[rec.MBID])
 		if sortKey > bestSort {
 			r := rec
 			bestRec = &r
@@ -488,15 +558,18 @@ func scoreAlbumCandidate(
 	req AlbumResolveRequest,
 	albumArtist string,
 	rel ReleaseRecord,
+	isMBIDMatch bool,
 	isUPCMatch bool,
+	inputRecMBIDByIdx map[int]string,
 	inputISRCByIdx map[int]string,
 	isrcRecordings map[string][]string,
 	fpScoresByIdx map[int]map[string]float64,
 ) scoredAlbum {
-	alignments := alignTracks(req.Tracks, rel.Tracks, albumArtist, isUPCMatch, inputISRCByIdx, isrcRecordings, fpScoresByIdx)
+	alignments := alignTracks(req.Tracks, rel.Tracks, albumArtist, isMBIDMatch, isUPCMatch, inputRecMBIDByIdx, inputISRCByIdx, isrcRecordings, fpScoresByIdx)
 
 	matchedCount := 0
 	sumTrackConf := 0.0
+	hasMBID := isMBIDMatch
 	hasISRC := false
 	hasFP := false
 	hasMeta := false
@@ -507,6 +580,8 @@ func scoreAlbumCandidate(
 			sumTrackConf += a.confidence
 			for _, s := range a.sources {
 				switch s {
+				case MatchSourceMBID:
+					hasMBID = true
 				case MatchSourceISRC:
 					hasISRC = true
 				case MatchSourceFingerprint:
@@ -563,7 +638,10 @@ func scoreAlbumCandidate(
 		baseConf = weightedScore / weightSum
 	}
 
-	// Strong identifier bonuses (UPC, ISRC, Chromaprint).
+	// Strong identifier bonuses (MBID, UPC, ISRC, Chromaprint).
+	if isMBIDMatch && matchRatio >= 0.5 {
+		baseConf = math.Min(1.0, baseConf*0.40+0.60)
+	}
 	if isUPCMatch && matchRatio >= 0.5 {
 		baseConf = math.Min(1.0, baseConf*0.55+0.45)
 	}
@@ -599,6 +677,9 @@ func scoreAlbumCandidate(
 	}
 
 	var sources []MatchSource
+	if hasMBID {
+		sources = append(sources, MatchSourceMBID)
+	}
 	if isUPCMatch {
 		sources = append(sources, MatchSourceUPC)
 	}
@@ -625,7 +706,9 @@ func alignTracks(
 	inputs []TrackInput,
 	relTracks []ReleaseTrackRecord,
 	albumArtist string,
+	isMBIDMatch bool,
 	isUPCMatch bool,
+	inputRecMBIDByIdx map[int]string,
 	inputISRCByIdx map[int]string,
 	isrcRecordings map[string][]string,
 	fpScoresByIdx map[int]map[string]float64,
@@ -654,7 +737,7 @@ func alignTracks(
 		if !ok || usedRel[j] {
 			continue
 		}
-		score, sources := scoreTrackPair(in, relTracks[j], albumArtist, isUPCMatch, true, inputISRCByIdx[in.Index], isrcRecordings, fpScoresByIdx[in.Index])
+		score, sources := scoreTrackPair(in, relTracks[j], albumArtist, isMBIDMatch, isUPCMatch, true, inputRecMBIDByIdx[in.Index], inputISRCByIdx[in.Index], isrcRecordings, fpScoresByIdx[in.Index])
 		if score >= defaultTrackThreshold {
 			usedRel[j] = true
 			tr := relTracks[j]
@@ -680,7 +763,7 @@ func alignTracks(
 			if usedRel[j] {
 				continue
 			}
-			score, sources := scoreTrackPair(in, rt, albumArtist, isUPCMatch, false, inputISRCByIdx[in.Index], isrcRecordings, fpScoresByIdx[in.Index])
+			score, sources := scoreTrackPair(in, rt, albumArtist, isMBIDMatch, isUPCMatch, false, inputRecMBIDByIdx[in.Index], inputISRCByIdx[in.Index], isrcRecordings, fpScoresByIdx[in.Index])
 			if score > bestScore {
 				bestScore = score
 				bestJ = j
@@ -709,13 +792,19 @@ func scoreTrackPair(
 	in TrackInput,
 	rt ReleaseTrackRecord,
 	albumArtist string,
+	isMBIDMatch bool,
 	isUPCMatch bool,
 	posMatched bool,
+	inputRecMBID string,
 	normISRC string,
 	isrcRecordings map[string][]string,
 	fpScores map[string]float64,
 ) (float64, []MatchSource) {
 	var sources []MatchSource
+	recMBIDMatch := inputRecMBID != "" && inputRecMBID == rt.RecordingMBID
+	if recMBIDMatch {
+		sources = append(sources, MatchSourceMBID)
+	}
 	isrcMatch := false
 	if normISRC != "" {
 		if slices.Contains(rt.ISRCs, normISRC) || slices.Contains(isrcRecordings[normISRC], rt.RecordingMBID) {
@@ -775,12 +864,15 @@ func scoreTrackPair(
 	if metaWeight > 0 {
 		metaConf = metaScore / metaWeight
 	}
-	if metaConf >= 0.55 && (hasTitle || hasDur) {
+	if metaConf >= 0.55 && (hasTitle || hasArtist) {
 		sources = append(sources, MatchSourceMetadata)
 	}
 
 	// Combine identifier and metadata scores.
 	score := metaConf
+	if recMBIDMatch {
+		score = math.Max(score, 0.98)
+	}
 	if isrcMatch {
 		if hasTitle && titleSim < 0.3 {
 			// Guard against mis-tagged ISRC if title completely disagrees.
@@ -791,13 +883,16 @@ func scoreTrackPair(
 	}
 	if fpSim >= defaultFingerprintThreshold {
 		fpConf := 0.70 + 0.30*fpSim
-		if metaConf > 0 {
+		if metaConf > 0 && (hasTitle || hasArtist) {
 			fpConf = 0.75*fpConf + 0.25*metaConf
 		}
 		score = math.Max(score, fpConf)
 	}
-	if isUPCMatch && posMatched && (!hasTitle || titleSim >= 0.4) {
-		if !slices.Contains(sources, MatchSourceUPC) {
+	if (isMBIDMatch || isUPCMatch) && posMatched && (!hasTitle || titleSim >= 0.4) {
+		if isMBIDMatch && !slices.Contains(sources, MatchSourceMBID) {
+			sources = append([]MatchSource{MatchSourceMBID}, sources...)
+		}
+		if isUPCMatch && !slices.Contains(sources, MatchSourceUPC) {
 			sources = append([]MatchSource{MatchSourceUPC}, sources...)
 		}
 		upcConf := 0.85
@@ -810,8 +905,11 @@ func scoreTrackPair(
 	return clamp01(score), sources
 }
 
-func scoreStandaloneRecording(in TrackInput, rec RecordingRecord, isrcMatch bool, fpSim float64) (float64, float64, []MatchSource) {
+func scoreStandaloneRecording(in TrackInput, rec RecordingRecord, mbidMatch, isrcMatch bool, fpSim float64) (float64, float64, []MatchSource) {
 	var sources []MatchSource
+	if mbidMatch {
+		sources = append(sources, MatchSourceMBID)
+	}
 	if isrcMatch {
 		sources = append(sources, MatchSourceISRC)
 	}
@@ -822,36 +920,49 @@ func scoreStandaloneRecording(in TrackInput, rec RecordingRecord, isrcMatch bool
 	metaWeight := 0.0
 	metaScore := 0.0
 	titleSim := 0.0
+	hasTextMeta := false
 	if in.Title != "" {
+		hasTextMeta = true
 		titleSim = normalize.TextSimilarity(in.Title, rec.Title)
 		metaScore += 0.50 * titleSim
 		metaWeight += 0.50
 	}
 	if in.Artist != "" {
+		hasTextMeta = true
 		artistSim := normalize.TextSimilarity(in.Artist, rec.ArtistName)
 		metaScore += 0.25 * artistSim
 		metaWeight += 0.25
 	}
 	if in.Album != "" && rec.PrimaryReleaseTitle != "" {
+		hasTextMeta = true
 		albumSim := normalize.TextSimilarity(in.Album, rec.PrimaryReleaseTitle)
 		metaScore += 0.10 * albumSim
 		metaWeight += 0.10
 	}
-	if in.DurationSec != nil && *in.DurationSec > 0 && rec.DurationMs != nil && *rec.DurationMs > 0 {
-		durSim := normalize.DurationSimilarity(*in.DurationSec, float64(*rec.DurationMs)/1000.0)
-		metaScore += 0.15 * durSim
+	if in.DurationSec != nil && *in.DurationSec > 0 {
 		metaWeight += 0.15
+		if rec.DurationMs != nil && *rec.DurationMs > 0 {
+			durSim := normalize.DurationSimilarity(*in.DurationSec, float64(*rec.DurationMs)/1000.0)
+			metaScore += 0.15 * durSim
+		} else {
+			// Missing duration on candidate is neutral rather than a free 1.0,
+			// so studio recordings with matching duration rank ahead of incomplete entries.
+			metaScore += 0.15 * 0.5
+		}
 	}
 
 	metaConf := 0.0
 	if metaWeight > 0 {
 		metaConf = metaScore / metaWeight
 	}
-	if metaConf >= 0.55 {
+	if hasTextMeta && metaConf >= 0.55 {
 		sources = append(sources, MatchSourceMetadata)
 	}
 
 	score := metaConf
+	if mbidMatch {
+		score = math.Max(score, 0.98)
+	}
 	if isrcMatch {
 		if in.Title != "" && titleSim < 0.3 {
 			score = math.Max(score, 0.75)
@@ -861,7 +972,7 @@ func scoreStandaloneRecording(in TrackInput, rec RecordingRecord, isrcMatch bool
 	}
 	if fpSim >= defaultFingerprintThreshold {
 		fpConf := 0.70 + 0.30*fpSim
-		if metaConf > 0 {
+		if hasTextMeta && metaConf > 0 {
 			fpConf = 0.75*fpConf + 0.25*metaConf
 		}
 		score = math.Max(score, fpConf)
@@ -875,10 +986,32 @@ func scoreStandaloneRecording(in TrackInput, rec RecordingRecord, isrcMatch bool
 		tieBreak += 0.010
 	}
 	if len(rec.ISRCs) > 0 {
+		tieBreak += 0.015
+	}
+	if rec.DurationMs != nil && *rec.DurationMs > 0 {
 		tieBreak += 0.005
 	}
 
 	return clamp01(score), clamp01(score) + tieBreak, sources
+}
+
+func isValidUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func unmatchedAlbumResponse(tracks []TrackInput, confidence float64) AlbumResolveResponse {

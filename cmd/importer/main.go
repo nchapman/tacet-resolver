@@ -57,7 +57,9 @@ func main() {
 		releasePath := fs.String("release", "", "Path to MusicBrainz release.tar.xz (or .jsonl)")
 		artistPath := fs.String("artist", "", "Optional path to MusicBrainz artist.tar.xz (or .jsonl)")
 		recordingPath := fs.String("recording", "", "Optional path to MusicBrainz recording.tar.xz (standalone recordings)")
-		batchSize := fs.Int("batch-size", 1000, "Releases per Postgres COPY batch")
+		batchSize := fs.Int("batch-size", 2500, "Releases per Postgres COPY batch")
+		workers := fs.Int("workers", 0, "Parallel JSON parsing workers (0 = auto)")
+		bulk := fs.Bool("bulk", false, "Drop secondary/GIN indexes before import and rebuild + ANALYZE after")
 		_ = fs.Parse(args)
 
 		if *releasePath == "" && *artistPath == "" && *recordingPath == "" {
@@ -70,23 +72,50 @@ func main() {
 		}
 
 		mbImp := importer.NewMusicBrainzImporter(pool, *batchSize, logger)
-		if *artistPath != "" {
+		if *workers > 0 {
+			mbImp.SetWorkers(*workers)
+		}
+		var importErr error
+		indexesDropped := false
+		if *bulk {
+			if err := mbImp.DropSecondaryIndexes(ctx); err != nil {
+				logger.Error("drop secondary indexes failed", "error", err)
+				os.Exit(1)
+			}
+			indexesDropped = true
+		}
+		if importErr == nil && *artistPath != "" {
 			if _, err := mbImp.ImportArtistsFile(ctx, *artistPath); err != nil {
 				logger.Error("artist import failed", "error", err)
-				os.Exit(1)
+				importErr = err
 			}
 		}
-		if *releasePath != "" {
+		if importErr == nil && *releasePath != "" {
 			if _, err := mbImp.ImportReleasesFile(ctx, *releasePath); err != nil {
 				logger.Error("release import failed", "error", err)
+				importErr = err
+			}
+		}
+		if importErr == nil && *recordingPath != "" {
+			if _, err := mbImp.ImportStandaloneRecordingsFile(ctx, *recordingPath); err != nil {
+				logger.Error("standalone recording import failed", "error", err)
+				importErr = err
+			}
+		}
+		if indexesDropped {
+			// Always rebuild dropped secondary/GIN indexes even if an import step
+			// failed, so the resolver database is never left without indexes.
+			rebuildCtx := ctx
+			if rebuildCtx.Err() != nil {
+				rebuildCtx = context.Background()
+			}
+			if err := mbImp.RebuildSecondaryIndexes(rebuildCtx); err != nil {
+				logger.Error("rebuild secondary indexes failed", "error", err)
 				os.Exit(1)
 			}
 		}
-		if *recordingPath != "" {
-			if _, err := mbImp.ImportStandaloneRecordingsFile(ctx, *recordingPath); err != nil {
-				logger.Error("standalone recording import failed", "error", err)
-				os.Exit(1)
-			}
+		if importErr != nil {
+			os.Exit(1)
 		}
 
 	case "acoustid":
@@ -120,7 +149,8 @@ func main() {
 		fs := flag.NewFlagSet("sync-fpindex", flag.ExitOnError)
 		fpURL := fs.String("fpindex-url", os.Getenv("FPINDEX_URL"), "acoustid-index base URL")
 		idxName := fs.String("index", envOrDefault("FPINDEX_NAME", "main"), "acoustid-index index name")
-		batchSize := fs.Int("batch-size", 1000, "Fingerprints per _update batch")
+		batchSize := fs.Int("batch-size", 2000, "Fingerprints per _update batch")
+		full := fs.Bool("full", false, "Re-sync all fingerprints from ID 0 instead of resuming from watermark")
 		_ = fs.Parse(args)
 
 		if *fpURL == "" {
@@ -129,7 +159,7 @@ func main() {
 		}
 		fpClient := fpindex.NewClient(*fpURL, *idxName)
 		aidImp := importer.NewAcoustIDImporter(pool, fpClient, *batchSize, logger)
-		if err := aidImp.SyncIndex(ctx); err != nil {
+		if err := aidImp.SyncIndex(ctx, *full); err != nil {
 			logger.Error("fpindex sync failed", "error", err)
 			os.Exit(1)
 		}

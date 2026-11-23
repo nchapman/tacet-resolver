@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,8 +31,9 @@ type mbArtistCredit struct {
 	Name       string `json:"name"`
 	JoinPhrase string `json:"joinphrase"`
 	Artist     struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
+		ID     string    `json:"id"`
+		Name   string    `json:"name"`
+		Genres []mbGenre `json:"genres"`
 	} `json:"artist"`
 }
 
@@ -138,6 +142,12 @@ type trackRow struct {
 	durationMs    *int
 }
 
+type trackKey struct {
+	releaseMBID string
+	discNum     int
+	trackNum    int
+}
+
 type isrcRow struct {
 	isrc          string
 	recordingMBID string
@@ -151,26 +161,134 @@ type artistRow struct {
 	genres   []string
 }
 
-// MusicBrainzImporter streams MusicBrainz JSONL dumps into our compact Postgres schema.
+type parsedRelease struct {
+	rel    releaseRow
+	recs   []recordingRow
+	tracks []trackRow
+	isrcs  []isrcRow
+}
+
+// MusicBrainzImporter streams MusicBrainz JSONL dumps into our compact Postgres
+// schema using parallel JSON parsing and batched Postgres COPY upserts.
 type MusicBrainzImporter struct {
 	pool      *pgxpool.Pool
 	batchSize int
+	workers   int
 	logger    *slog.Logger
 }
 
-// NewMusicBrainzImporter creates a new MusicBrainz JSONL importer.
+// NewMusicBrainzImporter creates a new high-throughput MusicBrainz JSONL importer.
 func NewMusicBrainzImporter(pool *pgxpool.Pool, batchSize int, logger *slog.Logger) *MusicBrainzImporter {
 	if batchSize <= 0 {
-		batchSize = 1000
+		batchSize = 2500
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
+	workers := min(runtime.GOMAXPROCS(0), 16)
+	if workers < 2 {
+		workers = 2
+	}
 	return &MusicBrainzImporter{
 		pool:      pool,
 		batchSize: batchSize,
+		workers:   workers,
 		logger:    logger,
 	}
+}
+
+// SetWorkers overrides the JSON parsing worker count.
+func (imp *MusicBrainzImporter) SetWorkers(n int) {
+	if n > 0 {
+		imp.workers = n
+	}
+}
+
+var secondaryIndexDrops = []string{
+	`DROP INDEX IF EXISTS idx_releases_barcode`,
+	`DROP INDEX IF EXISTS idx_releases_norm_artist_title`,
+	`DROP INDEX IF EXISTS idx_releases_norm_title_trgm`,
+	`DROP INDEX IF EXISTS idx_releases_norm_artist_trgm`,
+	`DROP INDEX IF EXISTS idx_recordings_norm_artist_title`,
+	`DROP INDEX IF EXISTS idx_recordings_norm_title_trgm`,
+	`DROP INDEX IF EXISTS idx_recordings_norm_artist_trgm`,
+	`DROP INDEX IF EXISTS idx_tracks_recording_mbid`,
+	`DROP INDEX IF EXISTS idx_recording_isrcs_recording_mbid`,
+}
+
+var secondaryIndexCreates = []struct {
+	name string
+	ddl  string
+}{
+	{"idx_releases_barcode", `CREATE INDEX IF NOT EXISTS idx_releases_barcode ON releases (barcode) WHERE barcode <> ''`},
+	{"idx_releases_norm_artist_title", `CREATE INDEX IF NOT EXISTS idx_releases_norm_artist_title ON releases (norm_artist, norm_title)`},
+	{"idx_recordings_norm_artist_title", `CREATE INDEX IF NOT EXISTS idx_recordings_norm_artist_title ON recordings (norm_artist, norm_title)`},
+	{"idx_tracks_recording_mbid", `CREATE INDEX IF NOT EXISTS idx_tracks_recording_mbid ON tracks (recording_mbid)`},
+	{"idx_recording_isrcs_recording_mbid", `CREATE INDEX IF NOT EXISTS idx_recording_isrcs_recording_mbid ON recording_isrcs (recording_mbid)`},
+	{"idx_releases_norm_title_trgm", `CREATE INDEX IF NOT EXISTS idx_releases_norm_title_trgm ON releases USING GIN (norm_title gin_trgm_ops)`},
+	{"idx_releases_norm_artist_trgm", `CREATE INDEX IF NOT EXISTS idx_releases_norm_artist_trgm ON releases USING GIN (norm_artist gin_trgm_ops)`},
+	{"idx_recordings_norm_title_trgm", `CREATE INDEX IF NOT EXISTS idx_recordings_norm_title_trgm ON recordings USING GIN (norm_title gin_trgm_ops)`},
+	{"idx_recordings_norm_artist_trgm", `CREATE INDEX IF NOT EXISTS idx_recordings_norm_artist_trgm ON recordings USING GIN (norm_artist gin_trgm_ops)`},
+}
+
+// DropSecondaryIndexes removes secondary and GIN trigram indexes prior to a
+// large bulk import so Postgres COPY/upsert does not thrash GIN indexes.
+func (imp *MusicBrainzImporter) DropSecondaryIndexes(ctx context.Context) error {
+	imp.logger.Info("dropping secondary/GIN indexes for bulk import")
+	for _, stmt := range secondaryIndexDrops {
+		if _, err := imp.pool.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("drop index (%s): %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+// RebuildSecondaryIndexes recreates all secondary and GIN trigram indexes in
+// parallel and runs ANALYZE on catalog tables.
+func (imp *MusicBrainzImporter) RebuildSecondaryIndexes(ctx context.Context) error {
+	start := time.Now()
+	imp.logger.Info("rebuilding secondary and GIN trigram indexes")
+
+	// Build indexes concurrently across separate connections (up to 3 at a time
+	// so we don't starve maintenance_work_mem).
+	sem := make(chan struct{}, 3)
+	errCh := make(chan error, len(secondaryIndexCreates))
+	var wg sync.WaitGroup
+
+	for _, idx := range secondaryIndexCreates {
+		wg.Add(1)
+		go func(name, ddl string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			t0 := time.Now()
+			imp.logger.Info("building index", "index", name)
+			if _, err := imp.pool.Exec(ctx, ddl); err != nil {
+				errCh <- fmt.Errorf("create index %s: %w", name, err)
+				return
+			}
+			imp.logger.Info("index built", "index", name, "elapsed", time.Since(t0).Round(time.Millisecond))
+		}(idx.name, idx.ddl)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		if err != nil {
+			return err
+		}
+	}
+
+	imp.logger.Info("running ANALYZE on catalog tables")
+	for _, tbl := range []string{"artists", "releases", "recordings", "tracks", "recording_isrcs"} {
+		if _, err := imp.pool.Exec(ctx, "ANALYZE "+tbl); err != nil {
+			return fmt.Errorf("analyze %s: %w", tbl, err)
+		}
+	}
+
+	imp.logger.Info("indexes rebuilt and analyzed", "elapsed", time.Since(start).Round(time.Second))
+	return nil
 }
 
 // ImportReleasesFile streams `release.tar.xz` (or plain `.jsonl`) and upserts
@@ -184,80 +302,154 @@ func (imp *MusicBrainzImporter) ImportReleasesFile(ctx context.Context, path str
 	return imp.ImportReleases(ctx, rc)
 }
 
-type trackKey struct {
-	releaseMBID string
-	discNum     int
-	trackNum    int
-}
-
-// ImportReleases parses JSONL release documents from r and bulk-upserts them.
+// ImportReleases parses JSONL release documents from r in parallel and bulk-upserts them.
 func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader) (int64, error) {
-	var (
-		releases   = make(map[string]releaseRow, imp.batchSize)
-		recordings = make(map[string]recordingRow, imp.batchSize*8)
-		tracks     = make(map[trackKey]trackRow, imp.batchSize*10)
-		isrcs      = make(map[isrcRow]struct{}, imp.batchSize*8)
-		total      int64
-	)
+	start := time.Now()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	flush := func() error {
-		if len(releases) == 0 {
-			return nil
-		}
-		if err := imp.flushReleaseBatch(ctx, releases, recordings, tracks, isrcs); err != nil {
-			return err
-		}
-		clear(releases)
-		clear(recordings)
-		clear(tracks)
-		clear(isrcs)
-		return nil
+	rawCh := make(chan [][]byte, imp.workers*2)
+	parsedCh := make(chan []parsedRelease, imp.workers*2)
+
+	// Stage 1: Parse JSONL chunks across worker goroutines.
+	var parseWG sync.WaitGroup
+	for i := 0; i < imp.workers; i++ {
+		parseWG.Add(1)
+		go func() {
+			defer parseWG.Done()
+			for chunk := range rawCh {
+				out := make([]parsedRelease, 0, len(chunk))
+				for _, line := range chunk {
+					rel, recs, trs, isrcList, err := parseReleaseLine(line)
+					if err != nil || rel == nil {
+						continue
+					}
+					out = append(out, parsedRelease{
+						rel:    *rel,
+						recs:   recs,
+						tracks: trs,
+						isrcs:  isrcList,
+					})
+				}
+				if len(out) > 0 {
+					select {
+					case parsedCh <- out:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
 	}
 
-	err := ScanJSONL(r, func(line []byte) error {
+	go func() {
+		parseWG.Wait()
+		close(parsedCh)
+	}()
+
+	// Stage 2: Writer goroutine aggregates parsed releases and flushes COPY batches.
+	var (
+		total    int64
+		writeErr error
+		writeWG  sync.WaitGroup
+	)
+	writeWG.Add(1)
+	go func() {
+		defer writeWG.Done()
+		releases := make(map[string]releaseRow, imp.batchSize)
+		recordings := make(map[string]recordingRow, imp.batchSize*8)
+		tracks := make(map[trackKey]trackRow, imp.batchSize*10)
+		isrcs := make(map[isrcRow]struct{}, imp.batchSize*8)
+
+		flush := func() error {
+			if len(releases) == 0 {
+				return nil
+			}
+			if err := imp.flushReleaseBatch(ctx, releases, recordings, tracks, isrcs); err != nil {
+				return err
+			}
+			clear(releases)
+			clear(recordings)
+			clear(tracks)
+			clear(isrcs)
+			return nil
+		}
+
+		for batch := range parsedCh {
+			for _, pr := range batch {
+				releases[pr.rel.mbid] = pr.rel
+				for _, rec := range pr.recs {
+					if existing, ok := recordings[rec.mbid]; !ok || preferRecording(rec, existing) {
+						recordings[rec.mbid] = rec
+					}
+				}
+				for _, tr := range pr.tracks {
+					tracks[trackKey{tr.releaseMBID, tr.discNum, tr.trackNum}] = tr
+				}
+				for _, ir := range pr.isrcs {
+					isrcs[ir] = struct{}{}
+				}
+				total++
+			}
+			if len(releases) >= imp.batchSize {
+				if err := flush(); err != nil {
+					writeErr = err
+					cancel()
+					return
+				}
+				if total%25000 < int64(imp.batchSize) {
+					rate := float64(total) / mathMax(time.Since(start).Seconds(), 0.001)
+					imp.logger.Info("imported musicbrainz releases", "count", total, "releases_per_sec", int(rate))
+				}
+			}
+		}
+		if err := flush(); err != nil {
+			writeErr = err
+			cancel()
+		}
+	}()
+
+	// Stage 0: Stream lines into chunks of 128 and feed workers.
+	const chunkLines = 128
+	chunk := make([][]byte, 0, chunkLines)
+	scanErr := ScanJSONL(r, func(line []byte) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		rel, recs, trs, isrcList, err := parseReleaseLine(line)
-		if err != nil {
-			imp.logger.Warn("skipping malformed release JSON line", "error", err)
-			return nil
-		}
-		if rel == nil {
-			return nil
-		}
-
-		releases[rel.mbid] = *rel
-		for _, rec := range recs {
-			if existing, ok := recordings[rec.mbid]; !ok || preferRecording(rec, existing) {
-				recordings[rec.mbid] = rec
-			}
-		}
-		for _, tr := range trs {
-			tracks[trackKey{tr.releaseMBID, tr.discNum, tr.trackNum}] = tr
-		}
-		for _, ir := range isrcList {
-			isrcs[ir] = struct{}{}
-		}
-		total++
-
-		if len(releases) >= imp.batchSize {
-			if err := flush(); err != nil {
-				return err
-			}
-			if total%10000 == 0 {
-				imp.logger.Info("imported musicbrainz releases", "count", total)
+		cp := make([]byte, len(line))
+		copy(cp, line)
+		chunk = append(chunk, cp)
+		if len(chunk) >= chunkLines {
+			select {
+			case rawCh <- chunk:
+				chunk = make([][]byte, 0, chunkLines)
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
 		return nil
 	})
-	if err != nil {
-		return total, err
+	if len(chunk) > 0 && ctx.Err() == nil {
+		select {
+		case rawCh <- chunk:
+		case <-ctx.Done():
+		}
 	}
-	if err := flush(); err != nil {
-		return total, err
+	close(rawCh)
+	writeWG.Wait()
+
+	if writeErr != nil {
+		return total, writeErr
 	}
-	imp.logger.Info("completed musicbrainz release import", "total_releases", total)
+	if scanErr != nil {
+		return total, scanErr
+	}
+	elapsed := time.Since(start)
+	imp.logger.Info("completed musicbrainz release import",
+		"total_releases", total,
+		"elapsed", elapsed.Round(time.Second),
+		"releases_per_sec", int(float64(total)/mathMax(elapsed.Seconds(), 0.001)),
+	)
 	return total, nil
 }
 
@@ -271,68 +463,145 @@ func (imp *MusicBrainzImporter) ImportArtistsFile(ctx context.Context, path stri
 	return imp.ImportArtists(ctx, rc)
 }
 
-// ImportArtists parses JSONL artist documents from r and bulk-upserts them.
+// ImportArtists parses JSONL artist documents from r in parallel and bulk-upserts them.
 func (imp *MusicBrainzImporter) ImportArtists(ctx context.Context, r io.Reader) (int64, error) {
-	var (
-		batch = make(map[string]artistRow, imp.batchSize*4)
-		total int64
-	)
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		if err := imp.flushArtistBatch(ctx, batch); err != nil {
-			return err
-		}
-		clear(batch)
-		return nil
+	start := time.Now()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	rawCh := make(chan [][]byte, imp.workers*2)
+	parsedCh := make(chan []artistRow, imp.workers*2)
+
+	var parseWG sync.WaitGroup
+	for i := 0; i < imp.workers; i++ {
+		parseWG.Add(1)
+		go func() {
+			defer parseWG.Done()
+			for chunk := range rawCh {
+				out := make([]artistRow, 0, len(chunk))
+				for _, line := range chunk {
+					var doc mbArtistDoc
+					if err := json.Unmarshal(line, &doc); err != nil {
+						continue
+					}
+					if !isValidUUID(doc.ID) || doc.Name == "" {
+						continue
+					}
+					aliases := make([]string, 0, len(doc.Aliases))
+					seenAlias := make(map[string]bool, len(doc.Aliases))
+					for _, a := range doc.Aliases {
+						if a.Name != "" && !seenAlias[a.Name] {
+							seenAlias[a.Name] = true
+							aliases = append(aliases, a.Name)
+						}
+					}
+					out = append(out, artistRow{
+						mbid:     doc.ID,
+						name:     doc.Name,
+						normName: normalize.Text(doc.Name),
+						aliases:  aliases,
+						genres:   extractTopGenres(doc.Genres, 8),
+					})
+				}
+				if len(out) > 0 {
+					select {
+					case parsedCh <- out:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
 	}
 
-	err := ScanJSONL(r, func(line []byte) error {
+	go func() {
+		parseWG.Wait()
+		close(parsedCh)
+	}()
+
+	var (
+		total    int64
+		writeErr error
+		writeWG  sync.WaitGroup
+	)
+	flushLimit := imp.batchSize * 4
+	writeWG.Add(1)
+	go func() {
+		defer writeWG.Done()
+		batch := make(map[string]artistRow, flushLimit)
+		flush := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
+			if err := imp.flushArtistBatch(ctx, batch); err != nil {
+				return err
+			}
+			clear(batch)
+			return nil
+		}
+		for rows := range parsedCh {
+			for _, a := range rows {
+				batch[a.mbid] = a
+				total++
+			}
+			if len(batch) >= flushLimit {
+				if err := flush(); err != nil {
+					writeErr = err
+					cancel()
+					return
+				}
+				if total%100000 < int64(flushLimit) {
+					rate := float64(total) / mathMax(time.Since(start).Seconds(), 0.001)
+					imp.logger.Info("imported musicbrainz artists", "count", total, "artists_per_sec", int(rate))
+				}
+			}
+		}
+		if err := flush(); err != nil {
+			writeErr = err
+			cancel()
+		}
+	}()
+
+	const chunkLines = 512
+	chunk := make([][]byte, 0, chunkLines)
+	scanErr := ScanJSONL(r, func(line []byte) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var doc mbArtistDoc
-		if err := json.Unmarshal(line, &doc); err != nil {
-			imp.logger.Warn("skipping malformed artist JSON line", "error", err)
-			return nil
-		}
-		if !isValidUUID(doc.ID) || doc.Name == "" {
-			return nil
-		}
-		aliases := make([]string, 0, len(doc.Aliases))
-		seenAlias := make(map[string]bool, len(doc.Aliases))
-		for _, a := range doc.Aliases {
-			if a.Name != "" && !seenAlias[a.Name] {
-				seenAlias[a.Name] = true
-				aliases = append(aliases, a.Name)
-			}
-		}
-		batch[doc.ID] = artistRow{
-			mbid:     doc.ID,
-			name:     doc.Name,
-			normName: normalize.Text(doc.Name),
-			aliases:  aliases,
-			genres:   extractTopGenres(doc.Genres, 8),
-		}
-		total++
-		if len(batch) >= imp.batchSize*4 {
-			if err := flush(); err != nil {
-				return err
-			}
-			if total%50000 == 0 {
-				imp.logger.Info("imported musicbrainz artists", "count", total)
+		cp := make([]byte, len(line))
+		copy(cp, line)
+		chunk = append(chunk, cp)
+		if len(chunk) >= chunkLines {
+			select {
+			case rawCh <- chunk:
+				chunk = make([][]byte, 0, chunkLines)
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
 		return nil
 	})
-	if err != nil {
-		return total, err
+	if len(chunk) > 0 && ctx.Err() == nil {
+		select {
+		case rawCh <- chunk:
+		case <-ctx.Done():
+		}
 	}
-	if err := flush(); err != nil {
-		return total, err
+	close(rawCh)
+	writeWG.Wait()
+
+	if writeErr != nil {
+		return total, writeErr
 	}
-	imp.logger.Info("completed musicbrainz artist import", "total_artists", total)
+	if scanErr != nil {
+		return total, scanErr
+	}
+	elapsed := time.Since(start)
+	imp.logger.Info("completed musicbrainz artist import",
+		"total_artists", total,
+		"elapsed", elapsed.Round(time.Second),
+		"artists_per_sec", int(float64(total)/mathMax(elapsed.Seconds(), 0.001)),
+	)
 	return total, nil
 }
 
@@ -376,8 +645,12 @@ func (imp *MusicBrainzImporter) ImportStandaloneRecordings(ctx context.Context, 
 		if !isValidUUID(doc.ID) || doc.Title == "" {
 			return nil
 		}
-		artistName, artistMBID := formatArtistCredit(doc.ArtistCredit)
+		artistName, artistMBID, artistGenres := formatArtistCredit(doc.ArtistCredit)
 		cleanISRCs := normalizeISRCs(doc.ISRCs)
+		genres := extractTopGenres(doc.Genres, 5)
+		if len(genres) == 0 {
+			genres = artistGenres
+		}
 		recordings[doc.ID] = recordingRow{
 			mbid:       doc.ID,
 			artistMBID: artistMBID,
@@ -387,7 +660,7 @@ func (imp *MusicBrainzImporter) ImportStandaloneRecordings(ctx context.Context, 
 			normArtist: normalize.Text(artistName),
 			durationMs: doc.Length,
 			isrcs:      cleanISRCs,
-			genres:     extractTopGenres(doc.Genres, 5),
+			genres:     genres,
 		}
 		for _, isrc := range cleanISRCs {
 			isrcs[isrcRow{isrc: isrc, recordingMBID: doc.ID}] = struct{}{}
@@ -417,7 +690,7 @@ func parseReleaseLine(line []byte) (*releaseRow, []recordingRow, []trackRow, []i
 		return nil, nil, nil, nil, nil
 	}
 
-	artistName, artistMBID := formatArtistCredit(doc.ArtistCredit)
+	artistName, artistMBID, relArtistGenres := formatArtistCredit(doc.ArtistCredit)
 	var rgMBID *string
 	var primaryType string
 	var secondaryTypes []string
@@ -436,6 +709,9 @@ func parseReleaseLine(line []byte) (*releaseRow, []recordingRow, []trackRow, []i
 
 	relYear := parseYear(doc.Date)
 	relGenres := extractTopGenres(append(slices.Clone(doc.Genres), rgGenres...), 5)
+	if len(relGenres) == 0 {
+		relGenres = relArtistGenres
+	}
 
 	discCount := len(doc.Media)
 	if discCount == 0 {
@@ -465,12 +741,12 @@ func parseReleaseLine(line []byte) (*releaseRow, []recordingRow, []trackRow, []i
 			if trTitle == "" {
 				trTitle = tr.Recording.Title
 			}
-			trArtist, trArtistMBID := formatArtistCredit(tr.ArtistCredit)
+			trArtist, trArtistMBID, trArtistGenres := formatArtistCredit(tr.ArtistCredit)
 			if trArtist == "" {
-				trArtist, trArtistMBID = formatArtistCredit(tr.Recording.ArtistCredit)
+				trArtist, trArtistMBID, trArtistGenres = formatArtistCredit(tr.Recording.ArtistCredit)
 			}
 			if trArtist == "" {
-				trArtist, trArtistMBID = artistName, artistMBID
+				trArtist, trArtistMBID, trArtistGenres = artistName, artistMBID, relArtistGenres
 			}
 			dur := tr.Length
 			if dur == nil {
@@ -494,14 +770,17 @@ func parseReleaseLine(line []byte) (*releaseRow, []recordingRow, []trackRow, []i
 			if recTitle == "" {
 				recTitle = trTitle
 			}
-			recArtist, recArtistMBID := formatArtistCredit(tr.Recording.ArtistCredit)
+			recArtist, recArtistMBID, recArtistGenres := formatArtistCredit(tr.Recording.ArtistCredit)
 			if recArtist == "" {
-				recArtist, recArtistMBID = trArtist, trArtistMBID
+				recArtist, recArtistMBID, recArtistGenres = trArtist, trArtistMBID, trArtistGenres
 			}
 			recISRCs := normalizeISRCs(tr.Recording.ISRCs)
 			recGenres := extractTopGenres(tr.Recording.Genres, 5)
 			if len(recGenres) == 0 {
 				recGenres = relGenres
+			}
+			if len(recGenres) == 0 {
+				recGenres = recArtistGenres
 			}
 			relID := doc.ID
 			recs = append(recs, recordingRow{
@@ -560,6 +839,10 @@ func (imp *MusicBrainzImporter) flushReleaseBatch(
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
+		return err
+	}
 
 	if len(releases) > 0 {
 		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_releases (LIKE releases INCLUDING DEFAULTS) ON COMMIT DROP`); err != nil {
@@ -707,6 +990,9 @@ func (imp *MusicBrainzImporter) flushArtistBatch(ctx context.Context, artists ma
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_artists (LIKE artists INCLUDING DEFAULTS) ON COMMIT DROP`); err != nil {
 		return err
 	}
@@ -732,12 +1018,13 @@ func (imp *MusicBrainzImporter) flushArtistBatch(ctx context.Context, artists ma
 	return tx.Commit(ctx)
 }
 
-func formatArtistCredit(credits []mbArtistCredit) (string, *string) {
+func formatArtistCredit(credits []mbArtistCredit) (string, *string, []string) {
 	if len(credits) == 0 {
-		return "", nil
+		return "", nil, nil
 	}
 	var b strings.Builder
 	var firstMBID *string
+	var artistGenres []mbGenre
 	for _, c := range credits {
 		name := c.Name
 		if name == "" {
@@ -749,8 +1036,11 @@ func formatArtistCredit(credits []mbArtistCredit) (string, *string) {
 			id := c.Artist.ID
 			firstMBID = &id
 		}
+		if len(c.Artist.Genres) > 0 {
+			artistGenres = append(artistGenres, c.Artist.Genres...)
+		}
 	}
-	return strings.TrimSpace(b.String()), firstMBID
+	return strings.TrimSpace(b.String()), firstMBID, extractTopGenres(artistGenres, 5)
 }
 
 func extractTopGenres(genres []mbGenre, limit int) []string {
@@ -840,4 +1130,11 @@ func nonNilSlice(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+func mathMax(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
 }

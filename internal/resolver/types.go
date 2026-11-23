@@ -20,18 +20,20 @@ type TrackInput struct {
 	Artist      string   `json:"artist,omitempty"`
 	Album       string   `json:"album,omitempty"`
 	Year        *int     `json:"year,omitempty"`
-	DurationSec *float64 `json:"durationSec,omitempty"`
-	ISRC        string   `json:"isrc,omitempty"`
-	Fingerprint string   `json:"fingerprint,omitempty"`
+	DurationSec   *float64 `json:"durationSec,omitempty"`
+	ISRC          string   `json:"isrc,omitempty"`
+	RecordingMBID string   `json:"recordingMbid,omitempty"`
+	Fingerprint   string   `json:"fingerprint,omitempty"`
 }
 
 // AlbumResolveRequest matches the OpenAPI AlbumResolveRequest schema.
 type AlbumResolveRequest struct {
-	Artist string       `json:"artist,omitempty"`
-	Album  string       `json:"album,omitempty"`
-	Year   *int         `json:"year,omitempty"`
-	UPC    string       `json:"upc,omitempty"`
-	Tracks []TrackInput `json:"tracks"`
+	Artist      string       `json:"artist,omitempty"`
+	Album       string       `json:"album,omitempty"`
+	Year        *int         `json:"year,omitempty"`
+	UPC         string       `json:"upc,omitempty"`
+	ReleaseMBID string       `json:"releaseMbid,omitempty"`
+	Tracks      []TrackInput `json:"tracks"`
 }
 
 // ResolvedAlbum matches the OpenAPI ResolvedAlbum schema.

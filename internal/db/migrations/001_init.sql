@@ -74,6 +74,12 @@ CREATE TABLE IF NOT EXISTS acoustid_track_mbids (
     PRIMARY KEY (track_id, recording_mbid)
 );
 
+CREATE TABLE IF NOT EXISTS acoustid_track_fingerprints (
+    fingerprint_id BIGINT NOT NULL,
+    track_id       BIGINT NOT NULL,
+    PRIMARY KEY (fingerprint_id, track_id)
+);
+
 CREATE TABLE IF NOT EXISTS acoustid_fingerprints (
     id              BIGINT PRIMARY KEY,
     track_id        BIGINT NOT NULL,

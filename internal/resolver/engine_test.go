@@ -85,7 +85,7 @@ func (f *fakeStore) GetRecordingsByMBIDs(_ context.Context, recordingMBIDs []str
 	return out, nil
 }
 
-func (f *fakeStore) SearchRecordingsByMetadata(_ context.Context, normArtist, normTitle string, _ int) ([]RecordingRecord, error) {
+func (f *fakeStore) SearchRecordingsByMetadata(_ context.Context, normArtist, normTitle string, _, _ int) ([]RecordingRecord, error) {
 	var out []RecordingRecord
 	for _, rec := range f.recordings {
 		if normalize.TextSimilarity(normTitle, rec.Title) >= 0.5 &&
@@ -370,5 +370,26 @@ func TestResolveAlbumCandidateCapPreservesHighPriorityUUID(t *testing.T) {
 	}
 	if !resp.Matched || resp.Album == nil || resp.Album.ReleaseMBID != targetRel {
 		t.Fatalf("expected high-priority ISRC release %s to survive candidate cap, got %+v", targetRel, resp.Album)
+	}
+}
+
+func TestResolveTracksFingerprintOnlyAndMBIDEnrichment(t *testing.T) {
+	store, encodedFP := makeTestCatalog()
+	engine := NewEngine(store, &fakeFPIndex{hits: []fpindex.SearchHit{{ID: 99, Score: 40}}}, nil)
+
+	resp, err := engine.ResolveTracks(context.Background(), TrackBatchResolveRequest{
+		Tracks: []TrackInput{
+			{Index: 0, DurationSec: ptr(284.0), Fingerprint: encodedFP},
+			{Index: 1, RecordingMBID: "22222222-2222-2222-2222-222222222222"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveTracks error: %v", err)
+	}
+	if !slices.Equal(resp.Tracks[0].MatchedBy, []MatchSource{MatchSourceFingerprint}) {
+		t.Fatalf("expected fingerprint-only matchedBy [fingerprint], got %v", resp.Tracks[0].MatchedBy)
+	}
+	if !resp.Tracks[1].Matched || !slices.Equal(resp.Tracks[1].MatchedBy, []MatchSource{MatchSourceMBID}) {
+		t.Fatalf("expected MBID-only match [mbid], got %+v", resp.Tracks[1])
 	}
 }

@@ -8,8 +8,11 @@ import (
 	"log/slog"
 	"math"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,11 +27,25 @@ type acoustidTrackMBIDDoc struct {
 	Disabled bool   `json:"disabled"`
 }
 
+type acoustidTrackFingerprintDoc struct {
+	TrackID       int64 `json:"track_id"`
+	FingerprintID int64 `json:"fingerprint_id"`
+}
+
 type acoustidFingerprintDoc struct {
 	ID          int64   `json:"id"`
-	TrackID     int64   `json:"track_id"`
 	Length      int     `json:"length"`
 	Fingerprint []int32 `json:"fingerprint"`
+}
+
+type trackMBIDKey struct {
+	trackID int64
+	mbid    string
+}
+
+type trackFPKey struct {
+	fingerprintID int64
+	trackID       int64
 }
 
 // AcoustIDImporter ingests AcoustID daily JSONL.gz dump files (from data.acoustid.org)
@@ -37,6 +54,7 @@ type AcoustIDImporter struct {
 	pool      *pgxpool.Pool
 	fpClient  *fpindex.Client
 	batchSize int
+	workers   int
 	logger    *slog.Logger
 }
 
@@ -44,25 +62,32 @@ type AcoustIDImporter struct {
 // if only loading Postgres.
 func NewAcoustIDImporter(pool *pgxpool.Pool, fpClient *fpindex.Client, batchSize int, logger *slog.Logger) *AcoustIDImporter {
 	if batchSize <= 0 {
-		batchSize = 1000
+		batchSize = 2000
 	}
 	if logger == nil {
 		logger = slog.Default()
+	}
+	workers := min(runtime.GOMAXPROCS(0), 12)
+	if workers < 2 {
+		workers = 2
 	}
 	return &AcoustIDImporter{
 		pool:      pool,
 		fpClient:  fpClient,
 		batchSize: batchSize,
+		workers:   workers,
 		logger:    logger,
 	}
 }
 
-// ImportDir walks dir in chronological order, importing `*-track_mbid-update.jsonl.gz`
-// first (so MBID mappings are known) and then `*-fingerprint-update.jsonl.gz`,
-// skipping files already past the stored watermark.
+// ImportDir walks dir in chronological order, importing:
+//  1. `*-track_mbid-update.jsonl.gz` -> acoustid_track_mbids
+//  2. `*-track_fingerprint-update.jsonl.gz` -> acoustid_track_fingerprints (MBID-linked only)
+//  3. `*-fingerprint-update.jsonl.gz` -> acoustid_fingerprints (MBID-linked only)
+//
+// Files already at or before the stored watermark are skipped.
 func (imp *AcoustIDImporter) ImportDir(ctx context.Context, dir string) error {
-	var mbidFiles []string
-	var fpFiles []string
+	var mbidFiles, tfpFiles, fpFiles []string
 
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -72,6 +97,8 @@ func (imp *AcoustIDImporter) ImportDir(ctx context.Context, dir string) error {
 		switch {
 		case strings.Contains(name, "-track_mbid-update.jsonl"):
 			mbidFiles = append(mbidFiles, path)
+		case strings.Contains(name, "-track_fingerprint-update.jsonl"):
+			tfpFiles = append(tfpFiles, path)
 		case strings.Contains(name, "-fingerprint-update.jsonl"):
 			fpFiles = append(fpFiles, path)
 		}
@@ -82,6 +109,7 @@ func (imp *AcoustIDImporter) ImportDir(ctx context.Context, dir string) error {
 	}
 
 	sort.Strings(mbidFiles)
+	sort.Strings(tfpFiles)
 	sort.Strings(fpFiles)
 
 	mbidWatermark, _ := imp.getWatermark(ctx, "acoustid_track_mbid")
@@ -100,6 +128,22 @@ func (imp *AcoustIDImporter) ImportDir(ctx context.Context, dir string) error {
 		imp.logger.Info("imported acoustid track_mbid file", "file", base, "rows", n)
 	}
 
+	tfpWatermark, _ := imp.getWatermark(ctx, "acoustid_track_fingerprint")
+	for _, path := range tfpFiles {
+		base := filepath.Base(path)
+		if tfpWatermark != "" && base <= tfpWatermark {
+			continue
+		}
+		n, err := imp.importTrackFingerprintFile(ctx, path)
+		if err != nil {
+			return fmt.Errorf("import %s: %w", path, err)
+		}
+		if err := imp.setWatermark(ctx, "acoustid_track_fingerprint", base); err != nil {
+			return err
+		}
+		imp.logger.Info("imported acoustid track_fingerprint file", "file", base, "rows", n)
+	}
+
 	fpWatermark, _ := imp.getWatermark(ctx, "acoustid_fingerprint")
 	for _, path := range fpFiles {
 		base := filepath.Base(path)
@@ -113,18 +157,13 @@ func (imp *AcoustIDImporter) ImportDir(ctx context.Context, dir string) error {
 		if err := imp.setWatermark(ctx, "acoustid_fingerprint", base); err != nil {
 			return err
 		}
-		imp.logger.Info("imported acoustid fingerprint file", "file", base, "rows", n)
+		imp.logger.Info("imported acoustid fingerprint file", "file", base, "linked_rows", n)
 	}
 
 	if imp.fpClient != nil {
-		return imp.SyncIndex(ctx)
+		return imp.SyncIndex(ctx, false)
 	}
 	return nil
-}
-
-type trackMBIDKey struct {
-	trackID int64
-	mbid    string
 }
 
 func (imp *AcoustIDImporter) importTrackMBIDFile(ctx context.Context, path string) (int64, error) {
@@ -134,7 +173,6 @@ func (imp *AcoustIDImporter) importTrackMBIDFile(ctx context.Context, path strin
 	}
 	defer rc.Close()
 
-	// Last-write-wins per (track_id, mbid) within a batch preserves disabled/re-enabled order.
 	pending := make(map[trackMBIDKey]bool, imp.batchSize*4)
 	var total int64
 
@@ -147,6 +185,9 @@ func (imp *AcoustIDImporter) importTrackMBIDFile(ctx context.Context, path strin
 			return err
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
+			return err
+		}
 
 		var insertRows [][]any
 		var deleteKeys []trackMBIDKey
@@ -211,95 +252,51 @@ func (imp *AcoustIDImporter) importTrackMBIDFile(ctx context.Context, path strin
 	return total, flush()
 }
 
-func (imp *AcoustIDImporter) importFingerprintFile(ctx context.Context, path string) (int64, error) {
+func (imp *AcoustIDImporter) importTrackFingerprintFile(ctx context.Context, path string) (int64, error) {
 	rc, err := OpenJSONLStream(path, "")
 	if err != nil {
 		return 0, err
 	}
 	defer rc.Close()
 
-	// Deduplicate by fingerprint ID (last-write-wins) so COPY + ON CONFLICT DO UPDATE never collides.
-	batch := make(map[int64]acoustidFingerprintDoc, imp.batchSize)
+	pending := make(map[trackFPKey]struct{}, imp.batchSize*4)
 	var total int64
 
 	flush := func() error {
-		if len(batch) == 0 {
+		if len(pending) == 0 {
 			return nil
 		}
-		// Only keep fingerprints whose track_id has at least one MusicBrainz recording MBID!
-		// This filters out ~75% of AcoustID bloat (~70M unidentified tracks).
-		trackIDs := make([]int64, 0, len(batch))
-		seenTrack := make(map[int64]bool, len(batch))
-		for _, d := range batch {
-			if !seenTrack[d.TrackID] {
-				seenTrack[d.TrackID] = true
-				trackIDs = append(trackIDs, d.TrackID)
-			}
-		}
-
-		mbidMap := make(map[int64][]string)
-		rows, err := imp.pool.Query(ctx, `
-			SELECT track_id, array_agg(recording_mbid::text ORDER BY recording_mbid)
-			FROM acoustid_track_mbids
-			WHERE track_id = ANY($1)
-			GROUP BY track_id
-		`, trackIDs)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var tid int64
-			var mbids []string
-			if err := rows.Scan(&tid, &mbids); err != nil {
-				rows.Close()
-				return err
-			}
-			mbidMap[tid] = mbids
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-
-		filtered := make([][]any, 0, len(batch))
-		for _, d := range batch {
-			mbids := mbidMap[d.TrackID]
-			if len(mbids) == 0 || len(d.Fingerprint) == 0 {
-				continue
-			}
-			filtered = append(filtered, []any{d.ID, d.TrackID, d.Length, d.Fingerprint, mbids})
-		}
-
-		clear(batch)
-		if len(filtered) == 0 {
-			return nil
-		}
-
 		tx, err := imp.pool.Begin(ctx)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-
-		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_afp (LIKE acoustid_fingerprints INCLUDING DEFAULTS) ON COMMIT DROP`); err != nil {
+		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
 			return err
 		}
-		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_afp"}, []string{
-			"id", "track_id", "duration_sec", "fingerprint", "recording_mbids",
-		}, pgx.CopyFromRows(filtered)); err != nil {
+		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_atf (fingerprint_id BIGINT, track_id BIGINT) ON COMMIT DROP`); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO acoustid_fingerprints SELECT * FROM tmp_afp
-			ON CONFLICT (id) DO UPDATE SET
-				track_id        = EXCLUDED.track_id,
-				duration_sec    = EXCLUDED.duration_sec,
-				fingerprint     = EXCLUDED.fingerprint,
-				recording_mbids = EXCLUDED.recording_mbids
-		`); err != nil {
+		rows := make([][]any, 0, len(pending))
+		for k := range pending {
+			rows = append(rows, []any{k.fingerprintID, k.trackID})
+		}
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_atf"}, []string{"fingerprint_id", "track_id"}, pgx.CopyFromRows(rows)); err != nil {
 			return err
 		}
-		total += int64(len(filtered))
+		// Keep only mappings whose track_id has an associated MusicBrainz recording MBID.
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO acoustid_track_fingerprints (fingerprint_id, track_id)
+			SELECT t.fingerprint_id, t.track_id
+			FROM tmp_atf t
+			WHERE EXISTS (SELECT 1 FROM acoustid_track_mbids m WHERE m.track_id = t.track_id)
+			ON CONFLICT (fingerprint_id, track_id) DO NOTHING
+		`)
+		if err != nil {
+			return err
+		}
+		total += tag.RowsAffected()
+		clear(pending)
 		return tx.Commit(ctx)
 	}
 
@@ -307,15 +304,15 @@ func (imp *AcoustIDImporter) importFingerprintFile(ctx context.Context, path str
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var doc acoustidFingerprintDoc
+		var doc acoustidTrackFingerprintDoc
 		if err := json.Unmarshal(line, &doc); err != nil {
 			return nil
 		}
-		if doc.ID <= 0 || doc.TrackID <= 0 || len(doc.Fingerprint) == 0 {
+		if doc.FingerprintID <= 0 || doc.TrackID <= 0 {
 			return nil
 		}
-		batch[doc.ID] = doc
-		if len(batch) >= imp.batchSize {
+		pending[trackFPKey{fingerprintID: doc.FingerprintID, trackID: doc.TrackID}] = struct{}{}
+		if len(pending) >= imp.batchSize*4 {
 			return flush()
 		}
 		return nil
@@ -326,8 +323,200 @@ func (imp *AcoustIDImporter) importFingerprintFile(ctx context.Context, path str
 	return total, flush()
 }
 
-// SyncIndex pushes all MBID-linked fingerprints from Postgres into acoustid-index.
-func (imp *AcoustIDImporter) SyncIndex(ctx context.Context) error {
+func (imp *AcoustIDImporter) importFingerprintFile(ctx context.Context, path string) (int64, error) {
+	rc, err := OpenJSONLStream(path, "")
+	if err != nil {
+		return 0, err
+	}
+	defer rc.Close()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	rawCh := make(chan [][]byte, imp.workers*2)
+	parsedCh := make(chan []acoustidFingerprintDoc, imp.workers*2)
+
+	var parseWG sync.WaitGroup
+	for i := 0; i < imp.workers; i++ {
+		parseWG.Add(1)
+		go func() {
+			defer parseWG.Done()
+			for chunk := range rawCh {
+				out := make([]acoustidFingerprintDoc, 0, len(chunk))
+				for _, line := range chunk {
+					var doc acoustidFingerprintDoc
+					if err := json.Unmarshal(line, &doc); err != nil {
+						continue
+					}
+					if doc.ID <= 0 || len(doc.Fingerprint) == 0 {
+						continue
+					}
+					out = append(out, doc)
+				}
+				if len(out) > 0 {
+					select {
+					case parsedCh <- out:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	go func() {
+		parseWG.Wait()
+		close(parsedCh)
+	}()
+
+	var (
+		total    int64
+		writeErr error
+		writeWG  sync.WaitGroup
+	)
+	writeWG.Add(1)
+	go func() {
+		defer writeWG.Done()
+		batch := make(map[int64]acoustidFingerprintDoc, imp.batchSize)
+
+		flush := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
+			fpIDs := make([]int64, 0, len(batch))
+			for id := range batch {
+				fpIDs = append(fpIDs, id)
+			}
+
+			// Join fingerprint_id -> track_id -> recording_mbids so we only store MBID-linked fingerprints.
+			type linkInfo struct {
+				trackID int64
+				mbids   []string
+			}
+			links := make(map[int64]linkInfo)
+			rows, err := imp.pool.Query(ctx, `
+				SELECT tf.fingerprint_id, MIN(tf.track_id), array_agg(DISTINCT tm.recording_mbid::text ORDER BY tm.recording_mbid::text)
+				FROM acoustid_track_fingerprints tf
+				JOIN acoustid_track_mbids tm ON tm.track_id = tf.track_id
+				WHERE tf.fingerprint_id = ANY($1)
+				GROUP BY tf.fingerprint_id
+			`, fpIDs)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var fpID, trackID int64
+				var mbids []string
+				if err := rows.Scan(&fpID, &trackID, &mbids); err != nil {
+					rows.Close()
+					return err
+				}
+				links[fpID] = linkInfo{trackID: trackID, mbids: mbids}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+
+			filtered := make([][]any, 0, len(links))
+			for fpID, link := range links {
+				doc := batch[fpID]
+				if len(link.mbids) == 0 || len(doc.Fingerprint) == 0 {
+					continue
+				}
+				filtered = append(filtered, []any{doc.ID, link.trackID, doc.Length, doc.Fingerprint, link.mbids})
+			}
+
+			clear(batch)
+			if len(filtered) == 0 {
+				return nil
+			}
+
+			tx, err := imp.pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_afp (LIKE acoustid_fingerprints INCLUDING DEFAULTS) ON COMMIT DROP`); err != nil {
+				return err
+			}
+			if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_afp"}, []string{
+				"id", "track_id", "duration_sec", "fingerprint", "recording_mbids",
+			}, pgx.CopyFromRows(filtered)); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO acoustid_fingerprints SELECT * FROM tmp_afp
+				ON CONFLICT (id) DO UPDATE SET
+					track_id        = EXCLUDED.track_id,
+					duration_sec    = EXCLUDED.duration_sec,
+					fingerprint     = EXCLUDED.fingerprint,
+					recording_mbids = EXCLUDED.recording_mbids
+			`); err != nil {
+				return err
+			}
+			total += int64(len(filtered))
+			return tx.Commit(ctx)
+		}
+
+		for docs := range parsedCh {
+			for _, d := range docs {
+				batch[d.ID] = d
+			}
+			if len(batch) >= imp.batchSize {
+				if err := flush(); err != nil {
+					writeErr = err
+					cancel()
+					return
+				}
+			}
+		}
+		if err := flush(); err != nil {
+			writeErr = err
+			cancel()
+		}
+	}()
+
+	const chunkLines = 128
+	chunk := make([][]byte, 0, chunkLines)
+	scanErr := ScanJSONL(rc, func(line []byte) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cp := make([]byte, len(line))
+		copy(cp, line)
+		chunk = append(chunk, cp)
+		if len(chunk) >= chunkLines {
+			select {
+			case rawCh <- chunk:
+				chunk = make([][]byte, 0, chunkLines)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+	if len(chunk) > 0 && ctx.Err() == nil {
+		select {
+		case rawCh <- chunk:
+		case <-ctx.Done():
+		}
+	}
+	close(rawCh)
+	writeWG.Wait()
+
+	if writeErr != nil {
+		return total, writeErr
+	}
+	return total, scanErr
+}
+
+// SyncIndex pushes MBID-linked fingerprints from Postgres into acoustid-index.
+// When full is false, it resumes from the last synced fingerprint ID stored in import_state.
+func (imp *AcoustIDImporter) SyncIndex(ctx context.Context, full bool) error {
 	if imp.fpClient == nil {
 		return fmt.Errorf("fpindex client is not configured")
 	}
@@ -336,6 +525,20 @@ func (imp *AcoustIDImporter) SyncIndex(ctx context.Context) error {
 	}
 
 	var lastID int64
+	if !full {
+		wm, err := imp.getWatermark(ctx, "acoustid_fpindex_last_id")
+		if err != nil {
+			return fmt.Errorf("read fpindex watermark: %w", err)
+		}
+		if wm != "" {
+			parsed, err := strconv.ParseInt(strings.TrimSpace(wm), 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid acoustid_fpindex_last_id watermark %q: %w", wm, err)
+			}
+			lastID = parsed
+		}
+	}
+
 	var synced int64
 	for {
 		rows, err := imp.pool.Query(ctx, `
@@ -386,12 +589,15 @@ func (imp *AcoustIDImporter) SyncIndex(ctx context.Context) error {
 			return err
 		}
 		synced += int64(len(changes))
+		if err := imp.setWatermark(ctx, "acoustid_fpindex_last_id", fmt.Sprintf("%d", lastID)); err != nil {
+			return err
+		}
 		if synced%50000 == 0 {
 			imp.logger.Info("synced fingerprints to acoustid-index", "count", synced)
 		}
 	}
 
-	imp.logger.Info("completed acoustid-index sync", "total_synced", synced)
+	imp.logger.Info("completed acoustid-index sync", "total_synced", synced, "last_id", lastID)
 	return nil
 }
 

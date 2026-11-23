@@ -1,0 +1,9 @@
+.git/
+data/
+bin/
+*.tar.xz
+*.tar.bz2
+*.jsonl
+*.jsonl.gz
+.env
+coverage.out

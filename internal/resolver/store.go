@@ -19,7 +19,7 @@ type Store interface {
 	GetReleasesWithTracks(ctx context.Context, releaseMBIDs []string) ([]ReleaseRecord, error)
 
 	GetRecordingsByMBIDs(ctx context.Context, recordingMBIDs []string) ([]RecordingRecord, error)
-	SearchRecordingsByMetadata(ctx context.Context, normArtist, normTitle string, limit int) ([]RecordingRecord, error)
+	SearchRecordingsByMetadata(ctx context.Context, normArtist, normTitle string, durationMs, limit int) ([]RecordingRecord, error)
 	GetArtistGenres(ctx context.Context, artistMBIDs []string) (map[string][]string, error)
 
 	GetFingerprintsByIDs(ctx context.Context, ids []int64) ([]FingerprintRecord, error)
@@ -109,6 +109,32 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 		limit = 25
 	}
 
+	// Fast path: composite B-tree lookup on exact normalized (artist, title).
+	if normArtist != "" && normAlbum != "" {
+		rows, err := s.pool.Query(ctx, `
+			SELECT mbid::text
+			FROM releases
+			WHERE norm_artist = $1 AND norm_title = $2
+			ORDER BY
+				CASE WHEN $3 > 0 THEN ABS(track_count - $3) ELSE 0 END ASC,
+				(status = 'Official') DESC,
+				(primary_type = 'Album') DESC,
+				(barcode <> '') DESC
+			LIMIT $4
+		`, normArtist, normAlbum, trackCount, limit)
+		if err != nil {
+			return nil, fmt.Errorf("exact search releases: %w", err)
+		}
+		exact, scanErr := scanStrings(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if len(exact) > 0 {
+			return exact, nil
+		}
+	}
+
 	var query string
 	var args []any
 
@@ -117,8 +143,7 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 		query = `
 			SELECT mbid::text
 			FROM releases
-			WHERE (norm_title % $1 OR norm_title = $1)
-			  AND (norm_artist % $2 OR norm_artist = $2)
+			WHERE norm_title % $1 AND norm_artist % $2
 			ORDER BY (similarity(norm_title, $1) * 0.6 + similarity(norm_artist, $2) * 0.4
 			          - CASE WHEN $3 > 0 THEN LEAST(ABS(track_count - $3), 10) * 0.02 ELSE 0 END) DESC
 			LIMIT $4`
@@ -127,7 +152,7 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 		query = `
 			SELECT mbid::text
 			FROM releases
-			WHERE norm_title % $1 OR norm_title = $1
+			WHERE norm_title % $1
 			ORDER BY similarity(norm_title, $1) DESC
 			LIMIT $2`
 		args = []any{normAlbum, limit}
@@ -135,7 +160,7 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 		query = `
 			SELECT mbid::text
 			FROM releases
-			WHERE norm_artist % $1 OR norm_artist = $1
+			WHERE norm_artist % $1
 			ORDER BY similarity(norm_artist, $1) DESC
 			LIMIT $2`
 		args = []any{normArtist, limit}
@@ -302,12 +327,54 @@ func (s *PostgresStore) GetRecordingsByMBIDs(ctx context.Context, recordingMBIDs
 	return scanRecordings(rows)
 }
 
-func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArtist, normTitle string, limit int) ([]RecordingRecord, error) {
+func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArtist, normTitle string, durationMs, limit int) ([]RecordingRecord, error) {
 	if normArtist == "" && normTitle == "" {
 		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 25
+	}
+
+	// Fast path: composite B-tree lookup on exact normalized (artist, title).
+	if normArtist != "" && normTitle != "" {
+		rows, err := s.pool.Query(ctx, `
+			SELECT
+				mbid::text,
+				COALESCE(artist_mbid::text, ''),
+				title,
+				artist_name,
+				duration_ms,
+				COALESCE(primary_release_mbid::text, ''),
+				COALESCE(primary_release_group_mbid::text, ''),
+				primary_release_title,
+				primary_release_year,
+				primary_type,
+				isrcs,
+				genres
+			FROM recordings
+			WHERE norm_artist = $1 AND norm_title = $2
+			ORDER BY
+				CASE
+					WHEN $3 > 0 AND duration_ms IS NOT NULL THEN ABS(duration_ms - $3)
+					WHEN $3 > 0 THEN 60000
+					ELSE 0
+				END ASC,
+				(COALESCE(array_length(isrcs, 1), 0) > 0) DESC,
+				(primary_type = 'Album') DESC,
+				(duration_ms IS NOT NULL) DESC
+			LIMIT $4
+		`, normArtist, normTitle, durationMs, limit)
+		if err != nil {
+			return nil, fmt.Errorf("exact search recordings: %w", err)
+		}
+		exact, scanErr := scanRecordings(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if len(exact) > 0 {
+			return exact, nil
+		}
 	}
 
 	var query string
@@ -330,9 +397,11 @@ func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArti
 				isrcs,
 				genres
 			FROM recordings
-			WHERE (norm_title % $1 OR norm_title = $1)
-			  AND (norm_artist % $2 OR norm_artist = $2)
-			ORDER BY (similarity(norm_title, $1) * 0.65 + similarity(norm_artist, $2) * 0.35) DESC
+			WHERE norm_title % $1 AND norm_artist % $2
+			ORDER BY
+				(similarity(norm_title, $1) * 0.65 + similarity(norm_artist, $2) * 0.35) DESC,
+				(COALESCE(array_length(isrcs, 1), 0) > 0) DESC,
+				(duration_ms IS NOT NULL) DESC
 			LIMIT $3`
 		args = []any{normTitle, normArtist, limit}
 	case normTitle != "":
@@ -351,8 +420,10 @@ func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArti
 				isrcs,
 				genres
 			FROM recordings
-			WHERE norm_title % $1 OR norm_title = $1
-			ORDER BY similarity(norm_title, $1) DESC
+			WHERE norm_title % $1
+			ORDER BY
+				similarity(norm_title, $1) DESC,
+				(COALESCE(array_length(isrcs, 1), 0) > 0) DESC
 			LIMIT $2`
 		args = []any{normTitle, limit}
 	default:
