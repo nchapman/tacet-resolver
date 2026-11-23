@@ -74,6 +74,25 @@ func (c *Client) Health(ctx context.Context) error {
 	return nil
 }
 
+// DeleteIndex deletes the configured index via DELETE /:index (used before a full re-sync).
+func (c *Client) DeleteIndex(ctx context.Context) error {
+	url := fmt.Sprintf("%s/%s", c.baseURL, c.indexName)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("fpindex delete index: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return fmt.Errorf("fpindex delete index HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+}
+
 // EnsureIndex idempotently creates the configured index via PUT /:index.
 func (c *Client) EnsureIndex(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/"+c.indexName, bytes.NewReader([]byte(`{}`)))

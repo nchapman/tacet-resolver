@@ -6,6 +6,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nchapman/tacet-resolver/internal/chromaprint"
 
 	"github.com/nchapman/tacet-resolver/internal/fpindex"
 )
@@ -480,9 +481,15 @@ func (s *PostgresStore) GetFingerprintsByIDs(ctx context.Context, ids []int64) (
 	var out []FingerprintRecord
 	for rows.Next() {
 		var rec FingerprintRecord
-		if err := rows.Scan(&rec.ID, &rec.DurationSec, &rec.Fingerprint, &rec.RecordingMBIDs); err != nil {
+		var rawFP []byte
+		if err := rows.Scan(&rec.ID, &rec.DurationSec, &rawFP, &rec.RecordingMBIDs); err != nil {
 			return nil, err
 		}
+		_, fp, err := chromaprint.DecodeRaw(rawFP)
+		if err != nil {
+			return nil, fmt.Errorf("decode stored fingerprint %d: %w", rec.ID, err)
+		}
+		rec.Fingerprint = fp
 		out = append(out, rec)
 	}
 	return out, rows.Err()

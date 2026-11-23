@@ -3,6 +3,7 @@ package importer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -22,14 +23,16 @@ import (
 )
 
 type acoustidTrackMBIDDoc struct {
-	TrackID  int64  `json:"track_id"`
-	MBID     string `json:"mbid"`
-	Disabled bool   `json:"disabled"`
+	TrackID         int64  `json:"track_id"`
+	MBID            string `json:"mbid"`
+	SubmissionCount int    `json:"submission_count"`
+	Disabled        bool   `json:"disabled"`
 }
 
 type acoustidTrackFingerprintDoc struct {
-	TrackID       int64 `json:"track_id"`
-	FingerprintID int64 `json:"fingerprint_id"`
+	TrackID         int64 `json:"track_id"`
+	FingerprintID   int64 `json:"fingerprint_id"`
+	SubmissionCount int   `json:"submission_count"`
 }
 
 type acoustidFingerprintDoc struct {
@@ -173,7 +176,11 @@ func (imp *AcoustIDImporter) importTrackMBIDFile(ctx context.Context, path strin
 	}
 	defer rc.Close()
 
-	pending := make(map[trackMBIDKey]bool, imp.batchSize*4)
+	type trackMBIDState struct {
+		disabled bool
+		count    int
+	}
+	pending := make(map[trackMBIDKey]trackMBIDState, imp.batchSize*4)
 	var total int64
 
 	flush := func() error {
@@ -191,25 +198,26 @@ func (imp *AcoustIDImporter) importTrackMBIDFile(ctx context.Context, path strin
 
 		var insertRows [][]any
 		var deleteKeys []trackMBIDKey
-		for k, disabled := range pending {
-			if disabled {
+		for k, st := range pending {
+			if st.disabled {
 				deleteKeys = append(deleteKeys, k)
 			} else {
-				insertRows = append(insertRows, []any{k.trackID, k.mbid})
+				insertRows = append(insertRows, []any{k.trackID, k.mbid, st.count})
 			}
 		}
 
 		if len(insertRows) > 0 {
-			if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_atm (track_id BIGINT, recording_mbid UUID) ON COMMIT DROP`); err != nil {
+			if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_atm (track_id BIGINT, recording_mbid UUID, submission_count INT) ON COMMIT DROP`); err != nil {
 				return err
 			}
-			if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_atm"}, []string{"track_id", "recording_mbid"}, pgx.CopyFromRows(insertRows)); err != nil {
+			if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_atm"}, []string{"track_id", "recording_mbid", "submission_count"}, pgx.CopyFromRows(insertRows)); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO acoustid_track_mbids (track_id, recording_mbid)
-				SELECT track_id, recording_mbid FROM tmp_atm
-				ON CONFLICT (track_id, recording_mbid) DO NOTHING
+				INSERT INTO acoustid_track_mbids (track_id, recording_mbid, submission_count)
+				SELECT track_id, recording_mbid, submission_count FROM tmp_atm
+				ON CONFLICT (track_id, recording_mbid) DO UPDATE SET
+					submission_count = GREATEST(acoustid_track_mbids.submission_count, EXCLUDED.submission_count)
 			`); err != nil {
 				return err
 			}
@@ -239,7 +247,14 @@ func (imp *AcoustIDImporter) importTrackMBIDFile(ctx context.Context, path strin
 		if doc.TrackID <= 0 || !isValidUUID(doc.MBID) {
 			return nil
 		}
-		pending[trackMBIDKey{trackID: doc.TrackID, mbid: doc.MBID}] = doc.Disabled
+		count := doc.SubmissionCount
+		if count <= 0 {
+			count = 1
+		}
+		pending[trackMBIDKey{trackID: doc.TrackID, mbid: doc.MBID}] = trackMBIDState{
+			disabled: doc.Disabled,
+			count:    count,
+		}
 		total++
 		if len(pending) >= imp.batchSize*4 {
 			return flush()
@@ -259,7 +274,7 @@ func (imp *AcoustIDImporter) importTrackFingerprintFile(ctx context.Context, pat
 	}
 	defer rc.Close()
 
-	pending := make(map[trackFPKey]struct{}, imp.batchSize*4)
+	pending := make(map[trackFPKey]int, imp.batchSize*4)
 	var total int64
 
 	flush := func() error {
@@ -274,23 +289,24 @@ func (imp *AcoustIDImporter) importTrackFingerprintFile(ctx context.Context, pat
 		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_atf (fingerprint_id BIGINT, track_id BIGINT) ON COMMIT DROP`); err != nil {
+		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_atf (fingerprint_id BIGINT, track_id BIGINT, submission_count INT) ON COMMIT DROP`); err != nil {
 			return err
 		}
 		rows := make([][]any, 0, len(pending))
-		for k := range pending {
-			rows = append(rows, []any{k.fingerprintID, k.trackID})
+		for k, count := range pending {
+			rows = append(rows, []any{k.fingerprintID, k.trackID, count})
 		}
-		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_atf"}, []string{"fingerprint_id", "track_id"}, pgx.CopyFromRows(rows)); err != nil {
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_atf"}, []string{"fingerprint_id", "track_id", "submission_count"}, pgx.CopyFromRows(rows)); err != nil {
 			return err
 		}
 		// Keep only mappings whose track_id has an associated MusicBrainz recording MBID.
 		tag, err := tx.Exec(ctx, `
-			INSERT INTO acoustid_track_fingerprints (fingerprint_id, track_id)
-			SELECT t.fingerprint_id, t.track_id
+			INSERT INTO acoustid_track_fingerprints (fingerprint_id, track_id, submission_count)
+			SELECT t.fingerprint_id, t.track_id, t.submission_count
 			FROM tmp_atf t
 			WHERE EXISTS (SELECT 1 FROM acoustid_track_mbids m WHERE m.track_id = t.track_id)
-			ON CONFLICT (fingerprint_id, track_id) DO NOTHING
+			ON CONFLICT (fingerprint_id, track_id) DO UPDATE SET
+				submission_count = GREATEST(acoustid_track_fingerprints.submission_count, EXCLUDED.submission_count)
 		`)
 		if err != nil {
 			return err
@@ -311,7 +327,14 @@ func (imp *AcoustIDImporter) importTrackFingerprintFile(ctx context.Context, pat
 		if doc.FingerprintID <= 0 || doc.TrackID <= 0 {
 			return nil
 		}
-		pending[trackFPKey{fingerprintID: doc.FingerprintID, trackID: doc.TrackID}] = struct{}{}
+		count := doc.SubmissionCount
+		if count <= 0 {
+			count = 1
+		}
+		k := trackFPKey{fingerprintID: doc.FingerprintID, trackID: doc.TrackID}
+		if count > pending[k] {
+			pending[k] = count
+		}
 		if len(pending) >= imp.batchSize*4 {
 			return flush()
 		}
@@ -424,7 +447,8 @@ func (imp *AcoustIDImporter) importFingerprintFile(ctx context.Context, path str
 				if len(link.mbids) == 0 || len(doc.Fingerprint) == 0 {
 					continue
 				}
-				filtered = append(filtered, []any{doc.ID, link.trackID, doc.Length, doc.Fingerprint, link.mbids})
+				compressed := chromaprint.EncodeRaw(1, doc.Fingerprint)
+				filtered = append(filtered, []any{doc.ID, link.trackID, doc.Length, compressed, link.mbids})
 			}
 
 			clear(batch)
@@ -520,6 +544,11 @@ func (imp *AcoustIDImporter) SyncIndex(ctx context.Context, full bool) error {
 	if imp.fpClient == nil {
 		return fmt.Errorf("fpindex client is not configured")
 	}
+	if full {
+		if err := imp.fpClient.DeleteIndex(ctx); err != nil {
+			return err
+		}
+	}
 	if err := imp.fpClient.EnsureIndex(ctx); err != nil {
 		return err
 	}
@@ -556,14 +585,18 @@ func (imp *AcoustIDImporter) SyncIndex(ctx context.Context, full bool) error {
 		count := 0
 		for rows.Next() {
 			var id int64
-			var fp []int32
-			if err := rows.Scan(&id, &fp); err != nil {
+			var rawFP []byte
+			if err := rows.Scan(&id, &rawFP); err != nil {
 				rows.Close()
 				return err
 			}
 			lastID = id
 			count++
 			if id <= 0 || id > math.MaxUint32 {
+				continue
+			}
+			_, fp, err := chromaprint.DecodeRaw(rawFP)
+			if err != nil || len(fp) == 0 {
 				continue
 			}
 			hashes := chromaprint.ExtractQuery(fp)
@@ -601,9 +634,76 @@ func (imp *AcoustIDImporter) SyncIndex(ctx context.Context, full bool) error {
 	return nil
 }
 
+// PruneFingerprints reduces storage by keeping only the top maxPerTrack
+// fingerprints per AcoustID track_id (ranked by submission_count, duration
+// match against MusicBrainz recordings.duration_ms, and non-truncated length)
+// and at most maxPerRecording track_ids per recording_mbid (ranked by
+// track_mbid submission_count).
+func (imp *AcoustIDImporter) PruneFingerprints(ctx context.Context, maxPerTrack, maxPerRecording int) (int64, error) {
+	if maxPerTrack <= 0 {
+		maxPerTrack = 1
+	}
+	if maxPerRecording <= 0 {
+		maxPerRecording = 3
+	}
+
+	tag, err := imp.pool.Exec(ctx, `
+		WITH ranked_tracks AS (
+			SELECT
+				tm.track_id,
+				tm.recording_mbid,
+				ROW_NUMBER() OVER (
+					PARTITION BY tm.recording_mbid
+					ORDER BY tm.submission_count DESC, tm.track_id ASC
+				) AS track_rank
+			FROM acoustid_track_mbids tm
+		),
+		kept_tracks AS (
+			SELECT DISTINCT track_id
+			FROM ranked_tracks
+			WHERE track_rank <= $2
+		),
+		ranked_fps AS (
+			SELECT
+				af.id,
+				ROW_NUMBER() OVER (
+					PARTITION BY af.track_id
+					ORDER BY
+						COALESCE(tf.submission_count, 1) DESC,
+						CASE
+							WHEN r.duration_ms IS NOT NULL AND af.duration_sec > 0
+								THEN ABS(af.duration_sec - ROUND(r.duration_ms / 1000.0))
+							ELSE 999999
+						END ASC,
+						af.duration_sec DESC,
+						af.id ASC
+				) AS fp_rank
+			FROM acoustid_fingerprints af
+			JOIN kept_tracks kt ON kt.track_id = af.track_id
+			LEFT JOIN acoustid_track_fingerprints tf
+				ON tf.fingerprint_id = af.id AND tf.track_id = af.track_id
+			LEFT JOIN recordings r ON r.mbid = af.recording_mbids[1]
+		)
+		DELETE FROM acoustid_fingerprints af
+		WHERE NOT EXISTS (
+			SELECT 1 FROM ranked_fps rf
+			WHERE rf.id = af.id AND rf.fp_rank <= $1
+		)
+	`, maxPerTrack, maxPerRecording)
+	if err != nil {
+		return 0, fmt.Errorf("prune fingerprints: %w", err)
+	}
+	deleted := tag.RowsAffected()
+	imp.logger.Info("pruned redundant fingerprints", "deleted", deleted, "max_per_track", maxPerTrack, "max_per_recording", maxPerRecording)
+	return deleted, nil
+}
+
 func (imp *AcoustIDImporter) getWatermark(ctx context.Context, source string) (string, error) {
 	var wm string
 	err := imp.pool.QueryRow(ctx, `SELECT watermark FROM import_state WHERE source = $1`, source).Scan(&wm)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
 	return wm, err
 }
 

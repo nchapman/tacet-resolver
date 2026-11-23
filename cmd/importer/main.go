@@ -164,6 +164,22 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "prune-fingerprints":
+		fs := flag.NewFlagSet("prune-fingerprints", flag.ExitOnError)
+		maxPerTrack := fs.Int("max-per-track", 1, "Maximum fingerprints to keep per AcoustID track_id")
+		maxPerRecording := fs.Int("max-per-recording", 3, "Maximum AcoustID track_ids to keep per MusicBrainz recording")
+		_ = fs.Parse(args)
+
+		if err := db.Migrate(ctx, pool); err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+		aidImp := importer.NewAcoustIDImporter(pool, nil, 1000, logger)
+		if _, err := aidImp.PruneFingerprints(ctx, *maxPerTrack, *maxPerRecording); err != nil {
+			logger.Error("prune fingerprints failed", "error", err)
+			os.Exit(1)
+		}
+
 	default:
 		usage()
 		os.Exit(2)
@@ -174,10 +190,11 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `Usage: tacet-importer <command> [flags]
 
 Commands:
-  migrate       Apply Postgres schema migrations
-  mb            Import MusicBrainz JSONL dumps (--release, --artist, --recording)
-  acoustid      Import AcoustID daily .jsonl.gz dumps (--dir) and sync fpindex
-  sync-fpindex  Push MBID-linked fingerprints from Postgres into acoustid-index`)
+  migrate             Apply Postgres schema migrations
+  mb                  Import MusicBrainz JSONL dumps (--release, --artist, --recording)
+  acoustid            Import AcoustID daily .jsonl.gz dumps (--dir) and sync fpindex
+  sync-fpindex        Push MBID-linked fingerprints from Postgres into acoustid-index
+  prune-fingerprints  Keep only the highest-consensus fingerprints per track/recording`)
 }
 
 func envOrDefault(key, fallback string) string {

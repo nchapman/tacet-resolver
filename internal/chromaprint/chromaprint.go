@@ -48,6 +48,12 @@ func Decode(encoded string) (algorithm int, fp []int32, err error) {
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: base64: %v", ErrInvalidFingerprint, err)
 	}
+	return DecodeRaw(raw)
+}
+
+// DecodeRaw decodes raw compressed Chromaprint bytes (without base64 framing)
+// into its algorithm version and raw 32-bit subfingerprints.
+func DecodeRaw(raw []byte) (algorithm int, fp []int32, err error) {
 	if len(raw) < 4 {
 		return 0, nil, fmt.Errorf("%w: header too short (%d bytes)", ErrInvalidFingerprint, len(raw))
 	}
@@ -128,6 +134,12 @@ func Decode(encoded string) (algorithm int, fp []int32, err error) {
 // Encode compresses raw 32-bit subfingerprints into the URL-safe unpadded
 // base64 Chromaprint format produced by `fpcalc -json`.
 func Encode(algorithm int, fp []int32) string {
+	return base64.RawURLEncoding.EncodeToString(EncodeRaw(algorithm, fp))
+}
+
+// EncodeRaw compresses raw 32-bit subfingerprints into Chromaprint's compact
+// binary format (typically ~75% smaller than a raw int32 array).
+func EncodeRaw(algorithm int, fp []int32) []byte {
 	size := len(fp)
 	header := []byte{
 		byte(algorithm),
@@ -136,7 +148,7 @@ func Encode(algorithm int, fp []int32) string {
 		byte(size & 0xff),
 	}
 	if size == 0 {
-		return base64.RawURLEncoding.EncodeToString(header)
+		return header
 	}
 
 	normalWriter := newBitWriter()
@@ -174,7 +186,7 @@ func Encode(algorithm int, fp []int32) string {
 	out = append(out, header...)
 	out = append(out, normalBytes...)
 	out = append(out, excBytes...)
-	return base64.RawURLEncoding.EncodeToString(out)
+	return out
 }
 
 // ExtractQuery extracts up to 120 unique 28-bit-masked query hashes from a raw
