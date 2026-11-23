@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/nchapman/tacet-resolver/internal/db"
 	"github.com/nchapman/tacet-resolver/internal/fpindex"
@@ -145,6 +146,63 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "acoustid-sync":
+		fs := flag.NewFlagSet("acoustid-sync", flag.ExitOnError)
+		baseURL := fs.String("base-url", "https://data.acoustid.org", "AcoustID dump base URL")
+		fromDate := fs.String("from", "", "Optional start date YYYY-MM-DD (inclusive)")
+		toDate := fs.String("to", "", "Optional end date YYYY-MM-DD (inclusive)")
+		maxPerTrack := fs.Int("max-per-track", 1, "Top fingerprints to keep per AcoustID track_id")
+		maxPerRecording := fs.Int("max-per-recording", 3, "Top AcoustID track_ids to keep per MusicBrainz recording")
+		dlConcurrency := fs.Int("download-concurrency", 4, "Rolling download prefetch window")
+		scratchDir := fs.String("scratch-dir", "/tmp/acoustid-sync", "Scratch directory for temporary downloaded files")
+		fpURL := fs.String("fpindex-url", os.Getenv("FPINDEX_URL"), "acoustid-index base URL")
+		idxName := fs.String("index", envOrDefault("FPINDEX_NAME", "main"), "acoustid-index index name")
+		batchSize := fs.Int("batch-size", 1000, "Rows per DB batch")
+		syncFP := fs.Bool("sync-fpindex", true, "Sync newly imported fingerprints into acoustid-index")
+		ignoreWM := fs.Bool("ignore-watermarks", false, "Process [from, to] window regardless of saved watermarks")
+		_ = fs.Parse(args)
+
+		if err := db.Migrate(ctx, pool); err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+		var fpClient *fpindex.Client
+		if *fpURL != "" && *syncFP {
+			fpClient = fpindex.NewClient(*fpURL, *idxName)
+		}
+		aidImp := importer.NewAcoustIDImporter(pool, fpClient, *batchSize, logger)
+		stats, err := aidImp.SyncFromRemote(ctx, importer.AcoustIDSyncOptions{
+			BaseURL:             *baseURL,
+			FromDate:            *fromDate,
+			ToDate:              *toDate,
+			MaxPerTrack:         *maxPerTrack,
+			MaxPerRecording:     *maxPerRecording,
+			DownloadConcurrency: *dlConcurrency,
+			ScratchDir:          *scratchDir,
+			SyncFPIndex:         *syncFP,
+			IgnoreWatermarks:    *ignoreWM,
+		})
+		if err != nil {
+			logger.Error("acoustid-sync failed", "error", err)
+			os.Exit(1)
+		}
+		mbDownloaded := float64(stats.BytesDownloaded) / (1024 * 1024)
+		keepPct := 0.0
+		if stats.RawFPSeen > 0 {
+			keepPct = 100.0 * float64(stats.KeptFPWritten) / float64(stats.RawFPSeen)
+		}
+		logger.Info("acoustid-sync complete",
+			"mbid_files", stats.MBIDFiles,
+			"track_fp_files", stats.TrackFPFiles,
+			"fp_files", stats.FPFiles,
+			"downloaded_mb", fmt.Sprintf("%.1f", mbDownloaded),
+			"keep_set_size", stats.KeepSetSize,
+			"raw_fp_seen", stats.RawFPSeen,
+			"kept_fp_written", stats.KeptFPWritten,
+			"keep_pct", fmt.Sprintf("%.1f%%", keepPct),
+			"elapsed", stats.Elapsed.Round(time.Millisecond).String(),
+		)
+
 	case "sync-fpindex":
 		fs := flag.NewFlagSet("sync-fpindex", flag.ExitOnError)
 		fpURL := fs.String("fpindex-url", os.Getenv("FPINDEX_URL"), "acoustid-index base URL")
@@ -192,7 +250,8 @@ func usage() {
 Commands:
   migrate             Apply Postgres schema migrations
   mb                  Import MusicBrainz JSONL dumps (--release, --artist, --recording)
-  acoustid            Import AcoustID daily .jsonl.gz dumps (--dir) and sync fpindex
+  acoustid            Import AcoustID daily .jsonl.gz dumps from a local dir (--dir)
+  acoustid-sync       Two-phase rolling-window sync directly from data.acoustid.org
   sync-fpindex        Push MBID-linked fingerprints from Postgres into acoustid-index
   prune-fingerprints  Keep only the highest-consensus fingerprints per track/recording`)
 }

@@ -178,7 +178,9 @@ func (c *Client) Search(ctx context.Context, hashes []uint32, limit int) ([]Sear
 	return out.Results, nil
 }
 
-// BatchUpdate submits a batch of inserts/deletes via POST /:index/_update.
+// BatchUpdate submits a batch of inserts/deletes via POST /:index/_update,
+// retrying transient connection resets/EOFs (e.g. during acoustid-index segment
+// merges or restarts).
 func (c *Client) BatchUpdate(ctx context.Context, changes []Change) error {
 	if len(changes) == 0 {
 		return nil
@@ -193,22 +195,39 @@ func (c *Client) BatchUpdate(ctx context.Context, changes []Change) error {
 	}
 
 	url := fmt.Sprintf("%s/%s/_update", c.baseURL, c.indexName)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	var lastErr error
+	for attempt := 1; attempt <= 5; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("fpindex batch update: %w", err)
-	}
-	defer resp.Body.Close()
+		resp, err := c.httpClient.Do(req)
+		if err == nil {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				_ = resp.Body.Close()
+				return nil
+			}
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("fpindex batch update: status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				return lastErr
+			}
+		} else {
+			lastErr = fmt.Errorf("fpindex batch update: %w", err)
+		}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("fpindex batch update: status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		select {
+		case <-time.After(time.Duration(attempt) * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	return nil
+	return lastErr
 }
