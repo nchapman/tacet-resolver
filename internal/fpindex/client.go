@@ -196,7 +196,7 @@ func (c *Client) BatchUpdate(ctx context.Context, changes []Change) error {
 
 	url := fmt.Sprintf("%s/%s/_update", c.baseURL, c.indexName)
 	var lastErr error
-	for attempt := 1; attempt <= 5; attempt++ {
+	for attempt := 1; attempt <= 15; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 		if err != nil {
 			return err
@@ -223,8 +223,12 @@ func (c *Client) BatchUpdate(ctx context.Context, changes []Change) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		delay := time.Duration(attempt*2) * time.Second
+		if delay > 10*time.Second {
+			delay = 10 * time.Second
+		}
 		select {
-		case <-time.After(time.Duration(attempt) * time.Second):
+		case <-time.After(delay):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
