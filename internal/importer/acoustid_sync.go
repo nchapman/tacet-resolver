@@ -2,10 +2,12 @@ package importer
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -86,7 +88,25 @@ func (imp *AcoustIDImporter) SyncFromRemote(ctx context.Context, opts AcoustIDSy
 		return AcoustIDSyncStats{}, fmt.Errorf("create scratch dir %s: %w", opts.ScratchDir, err)
 	}
 
-	httpClient := &http.Client{Timeout: 5 * time.Minute}
+	// Use HTTP/1.1 with short ResponseHeaderTimeout so a single stalled
+	// Cloudflare/origin socket cannot wedge all concurrent prefetch workers
+	// via shared HTTP/2 multiplexing.
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConnsPerHost:   opts.DownloadConcurrency * 2,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+	}
+	httpClient := &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Minute,
+	}
 
 	mbidFiles, tfpFiles, fpFiles, err := discoverAcoustIDFiles(ctx, httpClient, opts.BaseURL, opts.FromDate, opts.ToDate)
 	if err != nil {
@@ -161,16 +181,26 @@ func (imp *AcoustIDImporter) SyncFromRemote(ctx context.Context, opts AcoustIDSy
 	}
 
 	// Phase 3: Compute keep-set in Postgres before touching fingerprint-update files.
-	keepSize, err := imp.buildKeepSetTable(ctx, opts.MaxPerTrack, opts.MaxPerRecording)
-	if err != nil {
-		return stats, fmt.Errorf("build keep-set: %w", err)
+	// When resuming Phase 4 with no new track_mbid/track_fingerprint files, reuse
+	// the existing keep-set table if already populated.
+	var keepSize int64
+	if stats.MBIDFiles == 0 && stats.TrackFPFiles == 0 {
+		_ = imp.pool.QueryRow(ctx, `SELECT count(*) FROM acoustid_keep_fingerprints`).Scan(&keepSize)
+	}
+	if keepSize == 0 {
+		keepSize, err = imp.buildKeepSetTable(ctx, opts.MaxPerTrack, opts.MaxPerRecording)
+		if err != nil {
+			return stats, fmt.Errorf("build keep-set: %w", err)
+		}
+		imp.logger.Info("phase 3: computed pruned fingerprint keep-set",
+			"keep_set_size", keepSize,
+			"max_per_track", opts.MaxPerTrack,
+			"max_per_recording", opts.MaxPerRecording,
+		)
+	} else {
+		imp.logger.Info("phase 3: reusing existing fingerprint keep-set", "keep_set_size", keepSize)
 	}
 	stats.KeepSetSize = keepSize
-	imp.logger.Info("phase 3: computed pruned fingerprint keep-set",
-		"keep_set_size", keepSize,
-		"max_per_track", opts.MaxPerTrack,
-		"max_per_recording", opts.MaxPerRecording,
-	)
 
 	// Phase 4: Rolling download + keep-set-filtered ingestion of fingerprint-update files.
 	fpWM := ""
@@ -717,7 +747,7 @@ func processRollingFiles(
 
 func downloadFileWithRetry(ctx context.Context, client *http.Client, url, destPath string) (int64, error) {
 	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= 5; attempt++ {
 		n, err := downloadFileOnce(ctx, client, url, destPath)
 		if err == nil {
 			return n, nil
@@ -726,9 +756,10 @@ func downloadFileWithRetry(ctx context.Context, client *http.Client, url, destPa
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
+		client.CloseIdleConnections()
 		slog.Warn("acoustid download failed; retrying", "url", url, "attempt", attempt, "error", err)
 		select {
-		case <-time.After(time.Duration(attempt) * 2 * time.Second):
+		case <-time.After(time.Duration(attempt*attempt) * 2 * time.Second):
 		case <-ctx.Done():
 			return 0, ctx.Err()
 		}
