@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tacet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tacet}
+      POSTGRES_DB: ${POSTGRES_DB:-tacet_resolver}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - max_wal_size=4GB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tacet} -d ${POSTGRES_DB:-tacet_resolver}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  acoustid-index:
+    image: ghcr.io/acoustid/acoustid-index:main
+    restart: unless-stopped
+    # Required by acoustid-index's io_uring runtime under Docker's default seccomp profile.
+    security_opt:
+      - seccomp:unconfined
+    command:
+      - --host=0.0.0.0
+      - --port=8080
+      - --dir=/var/lib/fpindex
+    ports:
+      - "${FPINDEX_PORT:-6080}:8080"
+    volumes:
+      - fpindex_data:/var/lib/fpindex
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/_health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  resolver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      acoustid-index:
+        condition: service_healthy
+    environment:
+      LISTEN_ADDR: ":8080"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-tacet}:${POSTGRES_PASSWORD:-tacet}@postgres:5432/${POSTGRES_DB:-tacet_resolver}?sslmode=disable"
+      FPINDEX_URL: "http://acoustid-index:8080"
+      FPINDEX_NAME: "${FPINDEX_NAME:-main}"
+      AUTO_MIGRATE: "true"
+      RATE_LIMIT_RPS: "${RATE_LIMIT_RPS:-0}"
+      RATE_LIMIT_BURST: "${RATE_LIMIT_BURST:-0}"
+    ports:
+      - "${RESOLVER_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/v1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  importer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["import"]
+    entrypoint: ["/usr/local/bin/tacet-importer"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-tacet}:${POSTGRES_PASSWORD:-tacet}@postgres:5432/${POSTGRES_DB:-tacet_resolver}?sslmode=disable"
+      FPINDEX_URL: "http://acoustid-index:8080"
+      FPINDEX_NAME: "${FPINDEX_NAME:-main}"
+    volumes:
+      - ./data:/data:ro
+
+volumes:
+  pg_data:
+  fpindex_data:

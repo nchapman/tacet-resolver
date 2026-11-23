@@ -1,0 +1,470 @@
+package resolver
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/nchapman/tacet-resolver/internal/fpindex"
+)
+
+// Store defines the persistence queries required by the resolution engine.
+type Store interface {
+	FindReleaseMBIDsByBarcodes(ctx context.Context, barcodes []string, limit int) ([]string, error)
+	FindRecordingMBIDsByISRCs(ctx context.Context, isrcs []string) (map[string][]string, error)
+	FindReleaseMBIDsByRecordings(ctx context.Context, recordingMBIDs []string, limit int) ([]string, error)
+	SearchReleaseMBIDsByMetadata(ctx context.Context, normArtist, normAlbum string, trackCount, limit int) ([]string, error)
+	GetReleasesWithTracks(ctx context.Context, releaseMBIDs []string) ([]ReleaseRecord, error)
+
+	GetRecordingsByMBIDs(ctx context.Context, recordingMBIDs []string) ([]RecordingRecord, error)
+	SearchRecordingsByMetadata(ctx context.Context, normArtist, normTitle string, limit int) ([]RecordingRecord, error)
+	GetArtistGenres(ctx context.Context, artistMBIDs []string) (map[string][]string, error)
+
+	GetFingerprintsByIDs(ctx context.Context, ids []int64) ([]FingerprintRecord, error)
+}
+
+// FingerprintIndex is the narrow interface used from internal/fpindex.
+type FingerprintIndex interface {
+	Search(ctx context.Context, hashes []uint32, limit int) ([]fpindex.SearchHit, error)
+}
+
+// PostgresStore implements Store against PostgreSQL using pgxpool.
+type PostgresStore struct {
+	pool *pgxpool.Pool
+}
+
+// NewPostgresStore creates a Postgres-backed Store.
+func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
+	return &PostgresStore{pool: pool}
+}
+
+func (s *PostgresStore) FindReleaseMBIDsByBarcodes(ctx context.Context, barcodes []string, limit int) ([]string, error) {
+	if len(barcodes) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT mbid::text
+		FROM releases
+		WHERE barcode = ANY($1)
+		LIMIT $2
+	`, barcodes, limit)
+	if err != nil {
+		return nil, fmt.Errorf("find releases by barcode: %w", err)
+	}
+	defer rows.Close()
+	return scanStrings(rows)
+}
+
+func (s *PostgresStore) FindRecordingMBIDsByISRCs(ctx context.Context, isrcs []string) (map[string][]string, error) {
+	out := make(map[string][]string)
+	if len(isrcs) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT isrc, recording_mbid::text
+		FROM recording_isrcs
+		WHERE isrc = ANY($1)
+	`, isrcs)
+	if err != nil {
+		return nil, fmt.Errorf("find recordings by isrc: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var isrc, mbid string
+		if err := rows.Scan(&isrc, &mbid); err != nil {
+			return nil, err
+		}
+		out[isrc] = append(out[isrc], mbid)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) FindReleaseMBIDsByRecordings(ctx context.Context, recordingMBIDs []string, limit int) ([]string, error) {
+	if len(recordingMBIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT release_mbid::text
+		FROM tracks
+		WHERE recording_mbid = ANY($1::uuid[])
+		GROUP BY release_mbid
+		ORDER BY COUNT(*) DESC
+		LIMIT $2
+	`, recordingMBIDs, limit)
+	if err != nil {
+		return nil, fmt.Errorf("find releases by recordings: %w", err)
+	}
+	defer rows.Close()
+	return scanStrings(rows)
+}
+
+func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normArtist, normAlbum string, trackCount, limit int) ([]string, error) {
+	if normArtist == "" && normAlbum == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 25
+	}
+
+	var query string
+	var args []any
+
+	switch {
+	case normArtist != "" && normAlbum != "":
+		query = `
+			SELECT mbid::text
+			FROM releases
+			WHERE (norm_title % $1 OR norm_title = $1)
+			  AND (norm_artist % $2 OR norm_artist = $2)
+			ORDER BY (similarity(norm_title, $1) * 0.6 + similarity(norm_artist, $2) * 0.4
+			          - CASE WHEN $3 > 0 THEN LEAST(ABS(track_count - $3), 10) * 0.02 ELSE 0 END) DESC
+			LIMIT $4`
+		args = []any{normAlbum, normArtist, trackCount, limit}
+	case normAlbum != "":
+		query = `
+			SELECT mbid::text
+			FROM releases
+			WHERE norm_title % $1 OR norm_title = $1
+			ORDER BY similarity(norm_title, $1) DESC
+			LIMIT $2`
+		args = []any{normAlbum, limit}
+	default:
+		query = `
+			SELECT mbid::text
+			FROM releases
+			WHERE norm_artist % $1 OR norm_artist = $1
+			ORDER BY similarity(norm_artist, $1) DESC
+			LIMIT $2`
+		args = []any{normArtist, limit}
+	}
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search releases by metadata: %w", err)
+	}
+	defer rows.Close()
+	return scanStrings(rows)
+}
+
+func (s *PostgresStore) GetReleasesWithTracks(ctx context.Context, releaseMBIDs []string) ([]ReleaseRecord, error) {
+	if len(releaseMBIDs) == 0 {
+		return nil, nil
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT
+			mbid::text,
+			COALESCE(release_group_mbid::text, ''),
+			COALESCE(artist_mbid::text, ''),
+			title,
+			artist_name,
+			year,
+			first_release_year,
+			barcode,
+			status,
+			primary_type,
+			secondary_types,
+			disc_count,
+			track_count,
+			genres
+		FROM releases
+		WHERE mbid = ANY($1::uuid[])
+	`, releaseMBIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get releases: %w", err)
+	}
+	defer rows.Close()
+
+	byID := make(map[string]*ReleaseRecord, len(releaseMBIDs))
+	order := make([]string, 0, len(releaseMBIDs))
+	for rows.Next() {
+		var r ReleaseRecord
+		var year, firstYear pgtype.Int4
+		if err := rows.Scan(
+			&r.MBID,
+			&r.ReleaseGroupMBID,
+			&r.ArtistMBID,
+			&r.Title,
+			&r.ArtistName,
+			&year,
+			&firstYear,
+			&r.Barcode,
+			&r.Status,
+			&r.PrimaryType,
+			&r.SecondaryTypes,
+			&r.DiscCount,
+			&r.TrackCount,
+			&r.Genres,
+		); err != nil {
+			return nil, err
+		}
+		if year.Valid {
+			v := int(year.Int32)
+			r.Year = &v
+		}
+		if firstYear.Valid {
+			v := int(firstYear.Int32)
+			r.FirstReleaseYear = &v
+		}
+		byID[r.MBID] = &r
+		order = append(order, r.MBID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	trackRows, err := s.pool.Query(ctx, `
+		SELECT
+			t.release_mbid::text,
+			t.disc_num,
+			t.track_num,
+			t.recording_mbid::text,
+			COALESCE(t.artist_mbid::text, COALESCE(rec.artist_mbid::text, '')),
+			t.title,
+			t.artist_name,
+			COALESCE(t.duration_ms, rec.duration_ms),
+			COALESCE(rec.isrcs, '{}'),
+			COALESCE(rec.genres, '{}')
+		FROM tracks t
+		LEFT JOIN recordings rec ON rec.mbid = t.recording_mbid
+		WHERE t.release_mbid = ANY($1::uuid[])
+		ORDER BY t.release_mbid, t.disc_num, t.track_num
+	`, releaseMBIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get release tracks: %w", err)
+	}
+	defer trackRows.Close()
+
+	for trackRows.Next() {
+		var tr ReleaseTrackRecord
+		var dur pgtype.Int4
+		if err := trackRows.Scan(
+			&tr.ReleaseMBID,
+			&tr.DiscNum,
+			&tr.TrackNum,
+			&tr.RecordingMBID,
+			&tr.ArtistMBID,
+			&tr.Title,
+			&tr.ArtistName,
+			&dur,
+			&tr.ISRCs,
+			&tr.Genres,
+		); err != nil {
+			return nil, err
+		}
+		if dur.Valid {
+			v := int(dur.Int32)
+			tr.DurationMs = &v
+		}
+		if rel, ok := byID[tr.ReleaseMBID]; ok {
+			rel.Tracks = append(rel.Tracks, tr)
+		}
+	}
+	if err := trackRows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]ReleaseRecord, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) GetRecordingsByMBIDs(ctx context.Context, recordingMBIDs []string) ([]RecordingRecord, error) {
+	if len(recordingMBIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT
+			mbid::text,
+			COALESCE(artist_mbid::text, ''),
+			title,
+			artist_name,
+			duration_ms,
+			COALESCE(primary_release_mbid::text, ''),
+			COALESCE(primary_release_group_mbid::text, ''),
+			primary_release_title,
+			primary_release_year,
+			primary_type,
+			isrcs,
+			genres
+		FROM recordings
+		WHERE mbid = ANY($1::uuid[])
+	`, recordingMBIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get recordings: %w", err)
+	}
+	defer rows.Close()
+	return scanRecordings(rows)
+}
+
+func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArtist, normTitle string, limit int) ([]RecordingRecord, error) {
+	if normArtist == "" && normTitle == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 25
+	}
+
+	var query string
+	var args []any
+
+	switch {
+	case normArtist != "" && normTitle != "":
+		query = `
+			SELECT
+				mbid::text,
+				COALESCE(artist_mbid::text, ''),
+				title,
+				artist_name,
+				duration_ms,
+				COALESCE(primary_release_mbid::text, ''),
+				COALESCE(primary_release_group_mbid::text, ''),
+				primary_release_title,
+				primary_release_year,
+				primary_type,
+				isrcs,
+				genres
+			FROM recordings
+			WHERE (norm_title % $1 OR norm_title = $1)
+			  AND (norm_artist % $2 OR norm_artist = $2)
+			ORDER BY (similarity(norm_title, $1) * 0.65 + similarity(norm_artist, $2) * 0.35) DESC
+			LIMIT $3`
+		args = []any{normTitle, normArtist, limit}
+	case normTitle != "":
+		query = `
+			SELECT
+				mbid::text,
+				COALESCE(artist_mbid::text, ''),
+				title,
+				artist_name,
+				duration_ms,
+				COALESCE(primary_release_mbid::text, ''),
+				COALESCE(primary_release_group_mbid::text, ''),
+				primary_release_title,
+				primary_release_year,
+				primary_type,
+				isrcs,
+				genres
+			FROM recordings
+			WHERE norm_title % $1 OR norm_title = $1
+			ORDER BY similarity(norm_title, $1) DESC
+			LIMIT $2`
+		args = []any{normTitle, limit}
+	default:
+		return nil, nil
+	}
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search recordings by metadata: %w", err)
+	}
+	defer rows.Close()
+	return scanRecordings(rows)
+}
+
+func (s *PostgresStore) GetArtistGenres(ctx context.Context, artistMBIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string)
+	if len(artistMBIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT mbid::text, genres
+		FROM artists
+		WHERE mbid = ANY($1::uuid[]) AND array_length(genres, 1) > 0
+	`, artistMBIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get artist genres: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var mbid string
+		var genres []string
+		if err := rows.Scan(&mbid, &genres); err != nil {
+			return nil, err
+		}
+		out[mbid] = genres
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) GetFingerprintsByIDs(ctx context.Context, ids []int64) ([]FingerprintRecord, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, duration_sec, fingerprint, recording_mbids::text[]
+		FROM acoustid_fingerprints
+		WHERE id = ANY($1)
+	`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("get fingerprints: %w", err)
+	}
+	defer rows.Close()
+
+	var out []FingerprintRecord
+	for rows.Next() {
+		var rec FingerprintRecord
+		if err := rows.Scan(&rec.ID, &rec.DurationSec, &rec.Fingerprint, &rec.RecordingMBIDs); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+type rowScanner interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+}
+
+func scanStrings(rows rowScanner) ([]string, error) {
+	var out []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func scanRecordings(rows rowScanner) ([]RecordingRecord, error) {
+	var out []RecordingRecord
+	for rows.Next() {
+		var r RecordingRecord
+		var dur, year pgtype.Int4
+		if err := rows.Scan(
+			&r.MBID,
+			&r.ArtistMBID,
+			&r.Title,
+			&r.ArtistName,
+			&dur,
+			&r.PrimaryReleaseMBID,
+			&r.PrimaryReleaseGroupMBID,
+			&r.PrimaryReleaseTitle,
+			&year,
+			&r.PrimaryType,
+			&r.ISRCs,
+			&r.Genres,
+		); err != nil {
+			return nil, err
+		}
+		if dur.Valid {
+			v := int(dur.Int32)
+			r.DurationMs = &v
+		}
+		if year.Valid {
+			v := int(year.Int32)
+			r.PrimaryReleaseYear = &v
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

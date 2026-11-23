@@ -1,0 +1,158 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/nchapman/tacet-resolver/internal/db"
+	"github.com/nchapman/tacet-resolver/internal/fpindex"
+	"github.com/nchapman/tacet-resolver/internal/importer"
+)
+
+var version = "dev"
+
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cmd := os.Args[1]
+	args := os.Args[2:]
+
+	if cmd == "version" || cmd == "--version" || cmd == "-v" {
+		fmt.Println(version)
+		return
+	}
+
+	pool, err := db.Connect(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		logger.Error("database connection failed", "error", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+
+	switch cmd {
+	case "migrate":
+		if err := db.Migrate(ctx, pool); err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("migrations applied successfully")
+
+	case "mb":
+		fs := flag.NewFlagSet("mb", flag.ExitOnError)
+		releasePath := fs.String("release", "", "Path to MusicBrainz release.tar.xz (or .jsonl)")
+		artistPath := fs.String("artist", "", "Optional path to MusicBrainz artist.tar.xz (or .jsonl)")
+		recordingPath := fs.String("recording", "", "Optional path to MusicBrainz recording.tar.xz (standalone recordings)")
+		batchSize := fs.Int("batch-size", 1000, "Releases per Postgres COPY batch")
+		_ = fs.Parse(args)
+
+		if *releasePath == "" && *artistPath == "" && *recordingPath == "" {
+			fmt.Fprintln(os.Stderr, "at least one of --release, --artist, or --recording is required")
+			os.Exit(2)
+		}
+		if err := db.Migrate(ctx, pool); err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+
+		mbImp := importer.NewMusicBrainzImporter(pool, *batchSize, logger)
+		if *artistPath != "" {
+			if _, err := mbImp.ImportArtistsFile(ctx, *artistPath); err != nil {
+				logger.Error("artist import failed", "error", err)
+				os.Exit(1)
+			}
+		}
+		if *releasePath != "" {
+			if _, err := mbImp.ImportReleasesFile(ctx, *releasePath); err != nil {
+				logger.Error("release import failed", "error", err)
+				os.Exit(1)
+			}
+		}
+		if *recordingPath != "" {
+			if _, err := mbImp.ImportStandaloneRecordingsFile(ctx, *recordingPath); err != nil {
+				logger.Error("standalone recording import failed", "error", err)
+				os.Exit(1)
+			}
+		}
+
+	case "acoustid":
+		fs := flag.NewFlagSet("acoustid", flag.ExitOnError)
+		dir := fs.String("dir", "", "Directory containing AcoustID daily .jsonl.gz files")
+		fpURL := fs.String("fpindex-url", os.Getenv("FPINDEX_URL"), "acoustid-index base URL")
+		idxName := fs.String("index", envOrDefault("FPINDEX_NAME", "main"), "acoustid-index index name")
+		batchSize := fs.Int("batch-size", 1000, "Rows per batch")
+		_ = fs.Parse(args)
+
+		if *dir == "" {
+			fmt.Fprintln(os.Stderr, "--dir is required")
+			os.Exit(2)
+		}
+		if err := db.Migrate(ctx, pool); err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+
+		var fpClient *fpindex.Client
+		if *fpURL != "" {
+			fpClient = fpindex.NewClient(*fpURL, *idxName)
+		}
+		aidImp := importer.NewAcoustIDImporter(pool, fpClient, *batchSize, logger)
+		if err := aidImp.ImportDir(ctx, *dir); err != nil {
+			logger.Error("acoustid import failed", "error", err)
+			os.Exit(1)
+		}
+
+	case "sync-fpindex":
+		fs := flag.NewFlagSet("sync-fpindex", flag.ExitOnError)
+		fpURL := fs.String("fpindex-url", os.Getenv("FPINDEX_URL"), "acoustid-index base URL")
+		idxName := fs.String("index", envOrDefault("FPINDEX_NAME", "main"), "acoustid-index index name")
+		batchSize := fs.Int("batch-size", 1000, "Fingerprints per _update batch")
+		_ = fs.Parse(args)
+
+		if *fpURL == "" {
+			fmt.Fprintln(os.Stderr, "--fpindex-url or FPINDEX_URL is required")
+			os.Exit(2)
+		}
+		fpClient := fpindex.NewClient(*fpURL, *idxName)
+		aidImp := importer.NewAcoustIDImporter(pool, fpClient, *batchSize, logger)
+		if err := aidImp.SyncIndex(ctx); err != nil {
+			logger.Error("fpindex sync failed", "error", err)
+			os.Exit(1)
+		}
+
+	default:
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `Usage: tacet-importer <command> [flags]
+
+Commands:
+  migrate       Apply Postgres schema migrations
+  mb            Import MusicBrainz JSONL dumps (--release, --artist, --recording)
+  acoustid      Import AcoustID daily .jsonl.gz dumps (--dir) and sync fpindex
+  sync-fpindex  Push MBID-linked fingerprints from Postgres into acoustid-index`)
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

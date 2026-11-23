@@ -1,0 +1,309 @@
+openapi: 3.1.0
+info:
+  title: Tacet Metadata Resolver API
+  version: 1.0.0
+  description: >
+    Resolves local audio albums and tracks to canonical MusicBrainz IDs,
+    ISRCs, and genres using any combination of metadata, UPC/barcodes,
+    ISRCs, and optional Chromaprint (`fpcalc`) fingerprints.
+
+servers:
+  - url: http://localhost:8080
+
+paths:
+  /v1/health:
+    get:
+      summary: Health check
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  version:
+                    type: string
+
+  /v1/resolve/album:
+    post:
+      summary: Resolve an album and all of its tracks
+      operationId: resolveAlbum
+      description: >
+        Resolves an album to a single MusicBrainz Release and aligns each
+        input track to its Recording MBID. Clients may attach `fingerprint`
+        to 0, 1 (recommended anchor track for disambiguation), or N tracks.
+        Always returns HTTP 200 for valid requests; if no release matches
+        above threshold, returns `matched: false`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AlbumResolveRequest"
+      responses:
+        "200":
+          description: Album resolution result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlbumResolveResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/resolve/tracks:
+    post:
+      summary: Resolve a batch of standalone tracks
+      operationId: resolveTracks
+      description: >
+        Resolves up to 50 independent tracks (singles, compilations, or
+        `unmatchedIndices` from `/v1/resolve/album`). Results are returned
+        1-to-1 aligned with the input `tracks` array by `index`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrackBatchResolveRequest"
+      responses:
+        "200":
+          description: Track batch resolution result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrackBatchResolveResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  schemas:
+    MatchSource:
+      type: string
+      enum:
+        - mbid
+        - upc
+        - isrc
+        - fingerprint
+        - metadata
+
+    TrackInput:
+      type: object
+      required: [index]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          description: Caller-assigned 0-based position used to align response items.
+        disc:
+          type: integer
+          minimum: 1
+          description: 1-based disc number.
+        track:
+          type: integer
+          minimum: 1
+          description: 1-based track number within the disc.
+        title:
+          type: string
+        artist:
+          type: string
+        album:
+          type: string
+          description: Used primarily in `/v1/resolve/tracks`.
+        year:
+          type: integer
+        durationSec:
+          type: number
+          minimum: 0
+          description: Track duration in seconds (float; matches `fpcalc` duration when fingerprinting).
+        isrc:
+          type: string
+          description: Existing ISRC tag if present (e.g. `USRB40300025`).
+        fingerprint:
+          type: string
+          description: Optional Chromaprint fingerprint string from `fpcalc -json`.
+
+    AlbumResolveRequest:
+      type: object
+      required: [tracks]
+      properties:
+        artist:
+          type: string
+          description: Album artist name.
+        album:
+          type: string
+          description: Album title.
+        year:
+          type: integer
+        upc:
+          type: string
+          description: Barcode / UPC / EAN if present in file tags.
+        tracks:
+          type: array
+          minItems: 1
+          maxItems: 250
+          items:
+            $ref: "#/components/schemas/TrackInput"
+
+    ResolvedAlbum:
+      type: object
+      required: [releaseMbid, title, artist]
+      properties:
+        releaseMbid:
+          type: string
+          format: uuid
+        releaseGroupMbid:
+          type: string
+          format: uuid
+        artistMbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist:
+          type: string
+        year:
+          type: integer
+        upc:
+          type: string
+        genres:
+          type: array
+          items:
+            type: string
+
+    ResolvedTrack:
+      type: object
+      required: [index, matched, confidence]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          description: Matches `TrackInput.index`.
+        matched:
+          type: boolean
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        matchedBy:
+          type: array
+          items:
+            $ref: "#/components/schemas/MatchSource"
+        recordingMbid:
+          type: string
+          format: uuid
+        artistMbid:
+          type: string
+          format: uuid
+        releaseMbid:
+          type: string
+          format: uuid
+        releaseGroupMbid:
+          type: string
+          format: uuid
+        isrc:
+          type: string
+        title:
+          type: string
+        artist:
+          type: string
+        durationSec:
+          type: number
+        genres:
+          type: array
+          items:
+            type: string
+
+    AlbumResolveResponse:
+      type: object
+      required: [matched, confidence, tracks, unmatchedIndices]
+      properties:
+        matched:
+          type: boolean
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        matchedBy:
+          type: array
+          items:
+            $ref: "#/components/schemas/MatchSource"
+        album:
+          $ref: "#/components/schemas/ResolvedAlbum"
+        tracks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResolvedTrack"
+        unmatchedIndices:
+          type: array
+          description: Input `index` values that could not be matched to the resolved release.
+          items:
+            type: integer
+            minimum: 0
+
+    TrackBatchResolveRequest:
+      type: object
+      required: [tracks]
+      properties:
+        tracks:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/TrackInput"
+
+    TrackBatchResolveResponse:
+      type: object
+      required: [tracks]
+      properties:
+        tracks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResolvedTrack"
+
+    ErrorResponse:
+      type: object
+      required: [code, error]
+      properties:
+        code:
+          type: string
+          example: invalid_request
+        error:
+          type: string
+
+  responses:
+    BadRequest:
+      description: Invalid request payload
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    TooManyRequests:
+      description: Upstream or service rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Seconds to wait before retrying.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InternalError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"

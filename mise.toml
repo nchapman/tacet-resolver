@@ -1,0 +1,34 @@
+[tools]
+go = "1.26"
+golangci-lint = "latest"
+
+[tasks.build]
+description = "Build server and importer binaries"
+run = """
+go build -o bin/tacet-resolver ./cmd/server
+go build -o bin/tacet-importer ./cmd/importer
+"""
+
+[tasks.test]
+description = "Run unit tests with race detector"
+run = "go test -race ./..."
+
+[tasks.vet]
+description = "Run go vet"
+run = "go vet ./..."
+
+[tasks.check]
+description = "Run vet and tests"
+depends = ["vet", "test"]
+
+[tasks.up]
+description = "Start full Docker stack (postgres, acoustid-index, resolver)"
+run = "docker compose up -d --build"
+
+[tasks.down]
+description = "Stop Docker stack"
+run = "docker compose down"
+
+[tasks.migrate]
+description = "Apply database migrations"
+run = "go run ./cmd/importer migrate"
