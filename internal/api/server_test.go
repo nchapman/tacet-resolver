@@ -139,3 +139,47 @@ func TestRateLimitingReturns429(t *testing.T) {
 		t.Fatalf("expected Retry-After header on 429")
 	}
 }
+
+func TestReadyzAndAPIKeyAndValidation(t *testing.T) {
+	srv := NewServer(&stubResolver{}, Config{
+		APIKey: "secret-key",
+		ReadinessCheck: func(_ context.Context) error {
+			return errors.New("db down")
+		},
+	})
+
+	// /v1/readyz returns 503 when DB ping fails (and is not gated by API key).
+	req := httptest.NewRequest(http.MethodGet, "/v1/readyz", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on failing readyz, got %d", rec.Code)
+	}
+
+	// Missing API key -> 401.
+	body := `{"tracks":[{"index":0,"title":"Airbag"}]}`
+	req = httptest.NewRequest(http.MethodPost, "/v1/resolve/tracks", bytes.NewBufferString(body))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without API key, got %d", rec.Code)
+	}
+
+	// Valid API key + invalid recordingMbid -> 400.
+	badBody := `{"tracks":[{"index":0,"recordingMbid":"not-a-uuid"}]}`
+	req = httptest.NewRequest(http.MethodPost, "/v1/resolve/tracks", bytes.NewBufferString(badBody))
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid recordingMbid, got %d", rec.Code)
+	}
+
+	// Unknown route -> JSON 404.
+	req = httptest.NewRequest(http.MethodGet, "/v1/nonexistent", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("expected JSON 404, got %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+}

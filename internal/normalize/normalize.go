@@ -8,17 +8,30 @@ import (
 	"strings"
 	"unicode"
 
-	"golang.org/x/text/runes"
-	"golang.org/x/text/transform"
 	"golang.org/x/text/unicode/norm"
 )
 
 var (
-	featRe = regexp.MustCompile(`(?i)\s*[\(\[]?\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]?`)
+	featParenRe   = regexp.MustCompile(`(?i)\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]`)
+	featInlineRe  = regexp.MustCompile(`(?i)\s+(?:feat\.?|ft\.?|featuring)\s+[^(\[\-–—]+`)
+	editionRe     = regexp.MustCompile(`(?i)\s*[\(\[]\s*(?:\d{4}\s+)?(?:remaster(?:ed)?|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|special\s+edition|anniversary(?:\s+edition)?|bonus\s+tracks?|explicit|clean|mono|stereo)\s*[\)\]]`)
+	versionTagRes = []struct {
+		tag string
+		re  *regexp.Regexp
+	}{
+		{"live", regexp.MustCompile(`(?i)(?:[\(\[]\s*live(?:\b[^\)\]]*)?[\)\]]|\s[-–—]\s*live\b)`)},
+		{"acoustic", regexp.MustCompile(`(?i)(?:[\(\[]\s*acoustic(?:\b[^\)\]]*)?[\)\]]|\s[-–—]\s*acoustic\b)`)},
+		{"instrumental", regexp.MustCompile(`(?i)(?:[\(\[]\s*instrumental(?:\b[^\)\]]*)?[\)\]]|\s[-–—]\s*instrumental\b)`)},
+		{"karaoke", regexp.MustCompile(`(?i)(?:[\(\[]\s*karaoke(?:\b[^\)\]]*)?[\)\]]|\s[-–—]\s*karaoke\b)`)},
+		{"demo", regexp.MustCompile(`(?i)(?:[\(\[]\s*demo(?:\b[^\)\]]*)?[\)\]]|\s[-–—]\s*demo\b)`)},
+		{"remix", regexp.MustCompile(`(?i)(?:[\(\[]\s*[^\)\]]*\bremix\b[^\)\]]*[\)\]]|\s[-–—]\s*[^\(\[]*\bremix\b)`)},
+		{"radio edit", regexp.MustCompile(`(?i)(?:[\(\[]\s*radio\s+edit(?:\b[^\)\]]*)?[\)\]]|\s[-–—]\s*radio\s+edit\b)`)},
+	}
 )
 
 // Text normalizes an artist, album, or track title for fuzzy lookup and comparison:
-// folds Unicode diacritics, lowercases, expands "&" to "and", removes punctuation,
+// applies NFKC width folding, strips Latin diacritics (preserving Japanese
+// dakuten/handakuten), lowercases, expands "&" to "and", removes punctuation,
 // and collapses whitespace.
 func Text(s string) string {
 	s = strings.TrimSpace(s)
@@ -26,12 +39,9 @@ func Text(s string) string {
 		return ""
 	}
 
-	// Fold accents via NFD decomposition.
-	t := transform.Chain(norm.NFD, runes.Remove(runes.In(unicode.Mn)), norm.NFC)
-	if folded, _, err := transform.String(t, s); err == nil {
-		s = folded
-	}
-
+	// Fold full-width characters and compatibility equivalents without breaking
+	// composed Japanese dakuten/handakuten.
+	s = norm.NFKC.String(s)
 	s = strings.ToLower(s)
 	s = strings.ReplaceAll(s, "&", " and ")
 
@@ -39,6 +49,16 @@ func Text(s string) string {
 	b.Grow(len(s))
 	lastSpace := true
 	for _, r := range s {
+		if unicode.Is(unicode.Latin, r) && r > 0x7f {
+			// Decompose Latin characters only, stripping combining marks (é -> e).
+			for _, dr := range norm.NFD.String(string(r)) {
+				if !unicode.Is(unicode.Mn, dr) {
+					b.WriteRune(dr)
+					lastSpace = false
+				}
+			}
+			continue
+		}
 		switch {
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
 			b.WriteRune(r)
@@ -55,9 +75,46 @@ func Text(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// StripFeat removes trailing or parenthesized "feat. ..." credits before normalizing.
+// StripFeat removes parenthesized or trailing "feat. ..." credits before normalizing,
+// preserving subsequent parenthesized version tags like "(Live)".
 func StripFeat(s string) string {
-	return Text(featRe.ReplaceAllString(s, ""))
+	s = featParenRe.ReplaceAllString(s, "")
+	s = featInlineRe.ReplaceAllString(s, "")
+	return Text(s)
+}
+
+// StripEdition removes benign edition/remaster tags ("(2011 Remaster)", "(Deluxe Edition)")
+// before normalizing.
+func StripEdition(s string) string {
+	return Text(editionRe.ReplaceAllString(s, ""))
+}
+
+// CanonicalArtist normalizes an artist name and canonicalizes common Various Artists aliases.
+func CanonicalArtist(s string) string {
+	n := Text(s)
+	switch n {
+	case "va", "v a", "various", "various artist", "various artists":
+		return "various artists"
+	default:
+		return n
+	}
+}
+
+// VersionConflict reports whether a and b carry conflicting version-changing
+// tags (e.g. studio vs. Live/Instrumental/Acoustic/Remix/Karaoke/Demo).
+func VersionConflict(a, b string) bool {
+	ta := detectVersionTag(a)
+	tb := detectVersionTag(b)
+	return ta != tb
+}
+
+func detectVersionTag(s string) string {
+	for _, v := range versionTagRes {
+		if v.re.MatchString(s) {
+			return v.tag
+		}
+	}
+	return ""
 }
 
 // ISRC normalizes an ISRC code (uppercase ASCII alphanumerics only).
@@ -128,6 +185,16 @@ func TextSimilarity(a, b string) float64 {
 		}
 	}
 
+	// Also check benign edition-stripped titles ("Airbag (2017 Remaster)" vs "Airbag").
+	ea := StripEdition(a)
+	eb := StripEdition(b)
+	if ea != "" && eb != "" && (ea != na || eb != nb) {
+		edSim := blendSimilarity(ea, eb) * 0.98
+		if edSim > sim {
+			sim = edSim
+		}
+	}
+
 	// Handle leading "the " differences ("Beatles" vs "The Beatles").
 	ta := strings.TrimPrefix(na, "the ")
 	tb := strings.TrimPrefix(nb, "the ")
@@ -136,6 +203,11 @@ func TextSimilarity(a, b string) float64 {
 		if theSim > sim {
 			sim = theSim
 		}
+	}
+
+	// Penalize version-changing mismatches (e.g. studio vs Live/Instrumental/Karaoke).
+	if VersionConflict(a, b) {
+		sim *= 0.80
 	}
 
 	return sim
@@ -180,8 +252,8 @@ func levenshteinSimilarity(a, b string) float64 {
 }
 
 func tokenJaccard(a, b string) float64 {
-	ta := strings.Fields(a)
-	tb := strings.Fields(b)
+	ta := tokenize(a)
+	tb := tokenize(b)
 	if len(ta) == 0 || len(tb) == 0 {
 		return 0
 	}
@@ -206,8 +278,33 @@ func tokenJaccard(a, b string) float64 {
 	return float64(inter) / float64(union)
 }
 
+func tokenize(s string) []string {
+	fields := strings.Fields(s)
+	if len(fields) == 1 && containsCJK(fields[0]) {
+		rs := []rune(fields[0])
+		if len(rs) <= 1 {
+			return fields
+		}
+		bigrams := make([]string, 0, len(rs)-1)
+		for i := 0; i < len(rs)-1; i++ {
+			bigrams = append(bigrams, string(rs[i:i+2]))
+		}
+		return bigrams
+	}
+	return fields
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+			return true
+		}
+	}
+	return false
+}
+
 // DurationSimilarity scores how closely two track durations (in seconds) match.
-// Differences <= 2s score 1.0; decays smoothly to 0.0 around 20s delta.
+// Differences <= 2s score 1.0; decays smoothly to 0.0 at max(20s, 8% of shorter track).
 func DurationSimilarity(aSec, bSec float64) float64 {
 	if aSec <= 0 || bSec <= 0 {
 		return 0
@@ -216,8 +313,9 @@ func DurationSimilarity(aSec, bSec float64) float64 {
 	if diff <= 2.0 {
 		return 1.0
 	}
-	if diff >= 20.0 {
+	maxDiff := math.Max(20.0, 0.08*math.Min(aSec, bSec))
+	if diff >= maxDiff {
 		return 0.0
 	}
-	return 1.0 - (diff-2.0)/18.0
+	return 1.0 - (diff-2.0)/(maxDiff-2.0)
 }

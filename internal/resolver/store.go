@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,7 +16,7 @@ import (
 type Store interface {
 	FindReleaseMBIDsByBarcodes(ctx context.Context, barcodes []string, limit int) ([]string, error)
 	FindRecordingMBIDsByISRCs(ctx context.Context, isrcs []string) (map[string][]string, error)
-	FindReleaseMBIDsByRecordings(ctx context.Context, recordingMBIDs []string, limit int) ([]string, error)
+	FindReleaseMBIDsByRecordings(ctx context.Context, recordingMBIDs []string, trackCount, limit int) ([]string, error)
 	SearchReleaseMBIDsByMetadata(ctx context.Context, normArtist, normAlbum string, trackCount, limit int) ([]string, error)
 	GetReleasesWithTracks(ctx context.Context, releaseMBIDs []string) ([]ReleaseRecord, error)
 
@@ -41,14 +42,21 @@ func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
 	return &PostgresStore{pool: pool}
 }
 
+// Ping checks database connectivity for readiness probes.
+func (s *PostgresStore) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
+}
+
 func (s *PostgresStore) FindReleaseMBIDsByBarcodes(ctx context.Context, barcodes []string, limit int) ([]string, error) {
 	if len(barcodes) == 0 {
 		return nil, nil
 	}
+	// Include `barcode <> ''` explicitly so Postgres always uses the partial
+	// index `idx_releases_barcode` even with prepared/generic plans.
 	rows, err := s.pool.Query(ctx, `
 		SELECT mbid::text
 		FROM releases
-		WHERE barcode = ANY($1)
+		WHERE barcode = ANY($1) AND barcode <> ''
 		LIMIT $2
 	`, barcodes, limit)
 	if err != nil {
@@ -83,18 +91,35 @@ func (s *PostgresStore) FindRecordingMBIDsByISRCs(ctx context.Context, isrcs []s
 	return out, rows.Err()
 }
 
-func (s *PostgresStore) FindReleaseMBIDsByRecordings(ctx context.Context, recordingMBIDs []string, limit int) ([]string, error) {
+func (s *PostgresStore) FindReleaseMBIDsByRecordings(ctx context.Context, recordingMBIDs []string, trackCount, limit int) ([]string, error) {
 	if len(recordingMBIDs) == 0 {
 		return nil, nil
 	}
+	if limit <= 0 {
+		limit = 25
+	}
+	// Aggregate via the covering index idx_tracks_recording_mbid_cov first,
+	// then rank by distinct matched recordings + track-count proximity so
+	// studio albums are not crowded out by huge box sets/compilations.
 	rows, err := s.pool.Query(ctx, `
-		SELECT release_mbid::text
-		FROM tracks
-		WHERE recording_mbid = ANY($1::uuid[])
-		GROUP BY release_mbid
-		ORDER BY COUNT(*) DESC
-		LIMIT $2
-	`, recordingMBIDs, limit)
+		WITH hits AS (
+			SELECT release_mbid, COUNT(DISTINCT recording_mbid) AS matched_recs
+			FROM tracks
+			WHERE recording_mbid = ANY($1::uuid[])
+			GROUP BY release_mbid
+			ORDER BY matched_recs DESC
+			LIMIT 200
+		)
+		SELECT h.release_mbid::text
+		FROM hits h
+		JOIN releases r ON r.mbid = h.release_mbid
+		ORDER BY
+			h.matched_recs DESC,
+			CASE WHEN $2 > 0 THEN ABS(r.track_count - $2) ELSE 0 END ASC,
+			(r.status = 'Official') DESC,
+			(r.primary_type = 'Album') DESC
+		LIMIT $3
+	`, recordingMBIDs, trackCount, limit)
 	if err != nil {
 		return nil, fmt.Errorf("find releases by recordings: %w", err)
 	}
@@ -110,7 +135,7 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 		limit = 25
 	}
 
-	// Fast path: composite B-tree lookup on exact normalized (artist, title).
+	// Fast path 1: composite B-tree lookup on exact normalized (artist, title).
 	if normArtist != "" && normAlbum != "" {
 		rows, err := s.pool.Query(ctx, `
 			SELECT mbid::text
@@ -134,6 +159,31 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 		if len(exact) > 0 {
 			return exact, nil
 		}
+
+		// Fast path 2: exact B-tree artist + trigram title filter within that artist's catalog.
+		if utf8.RuneCountInString(normAlbum) >= 3 {
+			rows, err := s.pool.Query(ctx, `
+				SELECT mbid::text
+				FROM releases
+				WHERE norm_artist = $1 AND norm_title % $2
+				ORDER BY
+					similarity(norm_title, $2) DESC,
+					CASE WHEN $3 > 0 THEN ABS(track_count - $3) ELSE 0 END ASC,
+					(status = 'Official') DESC
+				LIMIT $4
+			`, normArtist, normAlbum, trackCount, limit)
+			if err != nil {
+				return nil, fmt.Errorf("artist-scoped search releases: %w", err)
+			}
+			scoped, scanErr := scanStrings(rows)
+			rows.Close()
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			if len(scoped) > 0 {
+				return scoped, nil
+			}
+		}
 	}
 
 	var query string
@@ -141,6 +191,9 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 
 	switch {
 	case normArtist != "" && normAlbum != "":
+		if utf8.RuneCountInString(normAlbum) < 3 || utf8.RuneCountInString(normArtist) < 3 {
+			return nil, nil
+		}
 		query = `
 			SELECT mbid::text
 			FROM releases
@@ -150,6 +203,9 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 			LIMIT $4`
 		args = []any{normAlbum, normArtist, trackCount, limit}
 	case normAlbum != "":
+		if utf8.RuneCountInString(normAlbum) < 3 {
+			return nil, nil
+		}
 		query = `
 			SELECT mbid::text
 			FROM releases
@@ -158,6 +214,9 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 			LIMIT $2`
 		args = []any{normAlbum, limit}
 	default:
+		if utf8.RuneCountInString(normArtist) < 3 {
+			return nil, nil
+		}
 		query = `
 			SELECT mbid::text
 			FROM releases
@@ -242,20 +301,19 @@ func (s *PostgresStore) GetReleasesWithTracks(ctx context.Context, releaseMBIDs 
 		return nil, err
 	}
 
+	// Avoid joining all candidate tracks against the 41M-row recordings table;
+	// engine.go enriches the single winning release's matched tracks via GetRecordingsByMBIDs.
 	trackRows, err := s.pool.Query(ctx, `
 		SELECT
 			t.release_mbid::text,
 			t.disc_num,
 			t.track_num,
 			t.recording_mbid::text,
-			COALESCE(t.artist_mbid::text, COALESCE(rec.artist_mbid::text, '')),
+			COALESCE(t.artist_mbid::text, ''),
 			t.title,
 			t.artist_name,
-			COALESCE(t.duration_ms, rec.duration_ms),
-			COALESCE(rec.isrcs, '{}'),
-			COALESCE(rec.genres, '{}')
+			t.duration_ms
 		FROM tracks t
-		LEFT JOIN recordings rec ON rec.mbid = t.recording_mbid
 		WHERE t.release_mbid = ANY($1::uuid[])
 		ORDER BY t.release_mbid, t.disc_num, t.track_num
 	`, releaseMBIDs)
@@ -276,8 +334,6 @@ func (s *PostgresStore) GetReleasesWithTracks(ctx context.Context, releaseMBIDs 
 			&tr.Title,
 			&tr.ArtistName,
 			&dur,
-			&tr.ISRCs,
-			&tr.Genres,
 		); err != nil {
 			return nil, err
 		}
@@ -376,6 +432,47 @@ func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArti
 		if len(exact) > 0 {
 			return exact, nil
 		}
+
+		// Fast path 2: exact B-tree artist + trigram title filter within that artist's recordings.
+		if utf8.RuneCountInString(normTitle) >= 3 {
+			rows, err := s.pool.Query(ctx, `
+				SELECT
+					mbid::text,
+					COALESCE(artist_mbid::text, ''),
+					title,
+					artist_name,
+					duration_ms,
+					COALESCE(primary_release_mbid::text, ''),
+					COALESCE(primary_release_group_mbid::text, ''),
+					primary_release_title,
+					primary_release_year,
+					primary_type,
+					isrcs,
+					genres
+				FROM recordings
+				WHERE norm_artist = $1 AND norm_title % $2
+				ORDER BY
+					similarity(norm_title, $2) DESC,
+					CASE
+						WHEN $3 > 0 AND duration_ms IS NOT NULL THEN ABS(duration_ms - $3)
+						WHEN $3 > 0 THEN 60000
+						ELSE 0
+					END ASC,
+					(COALESCE(array_length(isrcs, 1), 0) > 0) DESC
+				LIMIT $4
+			`, normArtist, normTitle, durationMs, limit)
+			if err != nil {
+				return nil, fmt.Errorf("artist-scoped search recordings: %w", err)
+			}
+			scoped, scanErr := scanRecordings(rows)
+			rows.Close()
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			if len(scoped) > 0 {
+				return scoped, nil
+			}
+		}
 	}
 
 	var query string
@@ -383,6 +480,9 @@ func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArti
 
 	switch {
 	case normArtist != "" && normTitle != "":
+		if utf8.RuneCountInString(normTitle) < 3 || utf8.RuneCountInString(normArtist) < 3 {
+			return nil, nil
+		}
 		query = `
 			SELECT
 				mbid::text,
@@ -406,6 +506,9 @@ func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArti
 			LIMIT $3`
 		args = []any{normTitle, normArtist, limit}
 	case normTitle != "":
+		if utf8.RuneCountInString(normTitle) < 3 {
+			return nil, nil
+		}
 		query = `
 			SELECT
 				mbid::text,

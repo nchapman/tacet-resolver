@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -43,16 +44,28 @@ type Client struct {
 	httpClient *http.Client
 }
 
-// NewClient creates a new acoustid-index client.
+// NewClient creates a new acoustid-index client with a pooled HTTP transport
+// sized for concurrent fingerprint lookups.
 func NewClient(baseURL, indexName string) *Client {
 	if indexName == "" {
 		indexName = "main"
+	}
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
 	}
 	return &Client{
 		baseURL:   strings.TrimRight(baseURL, "/"),
 		indexName: indexName,
 		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
+			Timeout:   10 * time.Second,
+			Transport: transport,
 		},
 	}
 }

@@ -41,7 +41,7 @@ func (f *fakeStore) FindRecordingMBIDsByISRCs(_ context.Context, isrcs []string)
 	return out, nil
 }
 
-func (f *fakeStore) FindReleaseMBIDsByRecordings(_ context.Context, recordingMBIDs []string, _ int) ([]string, error) {
+func (f *fakeStore) FindReleaseMBIDsByRecordings(_ context.Context, recordingMBIDs []string, _, _ int) ([]string, error) {
 	var out []string
 	for id, rel := range f.releases {
 		for _, tr := range rel.Tracks {
@@ -391,5 +391,35 @@ func TestResolveTracksFingerprintOnlyAndMBIDEnrichment(t *testing.T) {
 	}
 	if !resp.Tracks[1].Matched || !slices.Equal(resp.Tracks[1].MatchedBy, []MatchSource{MatchSourceMBID}) {
 		t.Fatalf("expected MBID-only match [mbid], got %+v", resp.Tracks[1])
+	}
+}
+
+func TestResolveAlbumZeroTracksNoNaN(t *testing.T) {
+	store, _ := makeTestCatalog()
+	engine := NewEngine(store, nil, nil)
+
+	resp, err := engine.ResolveAlbum(context.Background(), AlbumResolveRequest{
+		Artist: "Radiohead",
+		Album:  "OK Computer",
+		Tracks: nil,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.Matched || resp.Confidence != 0 {
+		t.Fatalf("expected unmatched 0 confidence for 0-track request, got %+v", resp)
+	}
+}
+
+func TestFingerprintConfidenceMonotonicWithMetadata(t *testing.T) {
+	rec := RecordingRecord{
+		MBID:       "rec-1",
+		Title:      "Completely Different Song",
+		ArtistName: "Other Band",
+	}
+	scoreZero, _, _ := scoreStandaloneRecording(TrackInput{Title: "ZZZZZ", Artist: "YYYYY"}, rec, false, false, 0.55)
+	scoreSmall, _, _ := scoreStandaloneRecording(TrackInput{Title: "Completely", Artist: "YYYYY"}, rec, false, false, 0.55)
+	if scoreZero >= scoreSmall {
+		t.Fatalf("expected score with 0 metadata similarity (%f) < score with partial metadata similarity (%f)", scoreZero, scoreSmall)
 	}
 }

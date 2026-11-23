@@ -64,3 +64,24 @@ func TestDurationSimilarity(t *testing.T) {
 		t.Fatalf("expected ~0.5 at 11s delta, got %f", s)
 	}
 }
+
+func TestJapaneseDakutenAndNFKCAndVersions(t *testing.T) {
+	if Text("ガラス") == Text("カラス") {
+		t.Fatalf("expected Japanese dakuten to be preserved: %q == %q", Text("ガラス"), Text("カラス"))
+	}
+	if got := Text("ＡＢＣ＆Ｄ"); got != "abc and d" {
+		t.Fatalf("expected NFKC full-width folding, got %q", got)
+	}
+	if CanonicalArtist("VA") != "various artists" {
+		t.Fatalf("expected VA -> various artists, got %q", CanonicalArtist("VA"))
+	}
+	if sim := TextSimilarity("Airbag (2017 Remaster)", "Airbag"); sim < 0.95 {
+		t.Fatalf("expected benign remaster tag to score high, got %f", sim)
+	}
+	if !VersionConflict("Airbag", "Airbag (Live)") {
+		t.Fatalf("expected studio vs Live to trigger VersionConflict")
+	}
+	if sim := TextSimilarity("Airbag", "Airbag (Live)"); sim >= 0.85 {
+		t.Fatalf("expected Live mismatch to be penalized, got %f", sim)
+	}
+}

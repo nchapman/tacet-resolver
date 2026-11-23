@@ -116,6 +116,7 @@ func (imp *AcoustIDImporter) ImportDir(ctx context.Context, dir string) error {
 	sort.Strings(fpFiles)
 
 	mbidWatermark, _ := imp.getWatermark(ctx, "acoustid_track_mbid")
+	mbidUpdated := false
 	for _, path := range mbidFiles {
 		base := filepath.Base(path)
 		if mbidWatermark != "" && base <= mbidWatermark {
@@ -128,7 +129,13 @@ func (imp *AcoustIDImporter) ImportDir(ctx context.Context, dir string) error {
 		if err := imp.setWatermark(ctx, "acoustid_track_mbid", base); err != nil {
 			return err
 		}
+		mbidUpdated = true
 		imp.logger.Info("imported acoustid track_mbid file", "file", base, "rows", n)
+	}
+	if mbidUpdated {
+		if err := imp.refreshFingerprintMBIDs(ctx); err != nil {
+			return fmt.Errorf("refresh fingerprint mbids: %w", err)
+		}
 	}
 
 	tfpWatermark, _ := imp.getWatermark(ctx, "acoustid_track_fingerprint")
@@ -599,7 +606,7 @@ func (imp *AcoustIDImporter) SyncIndex(ctx context.Context, full bool) error {
 			if err != nil || len(fp) == 0 {
 				continue
 			}
-			hashes := chromaprint.ExtractQuery(fp)
+			hashes := chromaprint.ExtractIndexHashes(fp)
 			if len(hashes) == 0 {
 				continue
 			}
@@ -696,6 +703,49 @@ func (imp *AcoustIDImporter) PruneFingerprints(ctx context.Context, maxPerTrack,
 	deleted := tag.RowsAffected()
 	imp.logger.Info("pruned redundant fingerprints", "deleted", deleted, "max_per_track", maxPerTrack, "max_per_recording", maxPerRecording)
 	return deleted, nil
+}
+
+// refreshFingerprintMBIDs updates acoustid_fingerprints.recording_mbids from
+// acoustid_track_mbids after daily track_mbid updates (propagating newly added
+// or disabled MBIDs) and removes fingerprints whose MBIDs were all disabled.
+func (imp *AcoustIDImporter) refreshFingerprintMBIDs(ctx context.Context) error {
+	updatedTag, err := imp.pool.Exec(ctx, `
+		WITH current_mbids AS (
+			SELECT
+				tf.fingerprint_id,
+				array_agg(DISTINCT tm.recording_mbid ORDER BY tm.recording_mbid) AS mbids
+			FROM acoustid_track_fingerprints tf
+			JOIN acoustid_track_mbids tm ON tm.track_id = tf.track_id
+			GROUP BY tf.fingerprint_id
+		)
+		UPDATE acoustid_fingerprints af
+		SET recording_mbids = cm.mbids
+		FROM current_mbids cm
+		WHERE af.id = cm.fingerprint_id
+		  AND af.recording_mbids IS DISTINCT FROM cm.mbids
+	`)
+	if err != nil {
+		return err
+	}
+	deletedTag, err := imp.pool.Exec(ctx, `
+		DELETE FROM acoustid_fingerprints af
+		WHERE NOT EXISTS (
+			SELECT 1
+			FROM acoustid_track_fingerprints tf
+			JOIN acoustid_track_mbids tm ON tm.track_id = tf.track_id
+			WHERE tf.fingerprint_id = af.id
+		)
+	`)
+	if err != nil {
+		return err
+	}
+	if updatedTag.RowsAffected() > 0 || deletedTag.RowsAffected() > 0 {
+		imp.logger.Info("refreshed acoustid fingerprint mbids",
+			"updated", updatedTag.RowsAffected(),
+			"deleted_orphans", deletedTag.RowsAffected(),
+		)
+	}
+	return nil
 }
 
 func (imp *AcoustIDImporter) getWatermark(ctx context.Context, source string) (string, error) {

@@ -28,7 +28,16 @@ func main() {
 	defer stop()
 
 	databaseURL := os.Getenv("DATABASE_URL")
-	pool, err := db.Connect(ctx, databaseURL)
+	maxConns := int32(envInt("DB_MAX_CONNS", 32))
+	minConns := int32(envInt("DB_MIN_CONNS", 4))
+	stmtTimeoutMs := envInt("DB_STATEMENT_TIMEOUT_MS", 5000)
+
+	pool, err := db.ConnectWithOptions(ctx, databaseURL, db.PoolOptions{
+		MaxConns:         maxConns,
+		MinConns:         minConns,
+		MaxConnLifetime:  30 * time.Minute,
+		StatementTimeout: time.Duration(stmtTimeoutMs) * time.Millisecond,
+	})
 	if err != nil {
 		logger.Error("database connection failed", "error", err)
 		os.Exit(1)
@@ -64,6 +73,9 @@ func main() {
 		Version:        version,
 		RateLimitRPS:   rps,
 		RateLimitBurst: burst,
+		TrustProxy:     os.Getenv("TRUST_PROXY") == "true",
+		APIKey:         os.Getenv("API_KEY"),
+		ReadinessCheck: store.Ping,
 		Logger:         logger,
 	})
 
@@ -86,7 +98,7 @@ func main() {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down server")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutCtx); err != nil {
 			logger.Error("server shutdown error", "error", err)
@@ -102,6 +114,15 @@ func main() {
 func envOrDefault(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
 	}
 	return fallback
 }

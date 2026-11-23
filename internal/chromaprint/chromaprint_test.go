@@ -116,3 +116,26 @@ func TestCompareTopBucketAndIndexZero(t *testing.T) {
 		t.Fatalf("expected ~1.0 when top bucket is at index 0, got %f", score)
 	}
 }
+
+func TestExtractQueryLeadingSilenceInvariance(t *testing.T) {
+	clean := make([]int32, 300)
+	for i := range clean {
+		clean[i] = int32((i + 1) * 2654435761)
+	}
+	withSilence := make([]int32, 0, 400)
+	for i := 0; i < 100; i++ {
+		withSilence = append(withSilence, silenceHash)
+	}
+	withSilence = append(withSilence, clean...)
+
+	q1 := ExtractQuery(clean)
+	q2 := ExtractQuery(withSilence)
+	if len(q1) != 120 || len(q2) != 120 {
+		t.Fatalf("expected 120 query hashes, got %d and %d", len(q1), len(q2))
+	}
+	for i := range q1 {
+		if q1[i] != q2[i] {
+			t.Fatalf("leading silence shifted query hash at index %d: %d != %d", i, q1[i], q2[i])
+		}
+	}
+}

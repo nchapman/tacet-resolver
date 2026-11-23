@@ -13,11 +13,11 @@ servers:
 paths:
   /v1/health:
     get:
-      summary: Health check
+      summary: Liveness health check
       operationId: getHealth
       responses:
         "200":
-          description: Service is healthy
+          description: Service process is alive
           content:
             application/json:
               schema:
@@ -29,6 +29,31 @@ paths:
                     enum: [ok]
                   version:
                     type: string
+
+  /v1/readyz:
+    get:
+      summary: Readiness health check (verifies Postgres connectivity)
+      operationId: getReadiness
+      responses:
+        "200":
+          description: Service is ready to handle traffic
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ready]
+                  version:
+                    type: string
+        "503":
+          description: Database is not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/resolve/album:
     post:
@@ -55,10 +80,16 @@ paths:
                 $ref: "#/components/schemas/AlbumResolveResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
 
   /v1/resolve/tracks:
     post:
@@ -83,10 +114,16 @@ paths:
                 $ref: "#/components/schemas/TrackBatchResolveResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
 
 components:
   schemas:
@@ -305,6 +342,24 @@ components:
           schema:
             type: integer
           description: Seconds to wait before retrying.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing or invalid API key (when API_KEY is configured)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    PayloadTooLarge:
+      description: Request body exceeds 1 MiB limit
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    GatewayTimeout:
+      description: Resolution exceeded server timeout
       content:
         application/json:
           schema:

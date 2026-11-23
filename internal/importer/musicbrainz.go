@@ -213,6 +213,7 @@ var secondaryIndexDrops = []string{
 	`DROP INDEX IF EXISTS idx_recordings_norm_title_trgm`,
 	`DROP INDEX IF EXISTS idx_recordings_norm_artist_trgm`,
 	`DROP INDEX IF EXISTS idx_tracks_recording_mbid`,
+	`DROP INDEX IF EXISTS idx_tracks_recording_mbid_cov`,
 	`DROP INDEX IF EXISTS idx_recording_isrcs_recording_mbid`,
 }
 
@@ -223,8 +224,7 @@ var secondaryIndexCreates = []struct {
 	{"idx_releases_barcode", `CREATE INDEX IF NOT EXISTS idx_releases_barcode ON releases (barcode) WHERE barcode <> ''`},
 	{"idx_releases_norm_artist_title", `CREATE INDEX IF NOT EXISTS idx_releases_norm_artist_title ON releases (norm_artist, norm_title)`},
 	{"idx_recordings_norm_artist_title", `CREATE INDEX IF NOT EXISTS idx_recordings_norm_artist_title ON recordings (norm_artist, norm_title)`},
-	{"idx_tracks_recording_mbid", `CREATE INDEX IF NOT EXISTS idx_tracks_recording_mbid ON tracks (recording_mbid)`},
-	{"idx_recording_isrcs_recording_mbid", `CREATE INDEX IF NOT EXISTS idx_recording_isrcs_recording_mbid ON recording_isrcs (recording_mbid)`},
+	{"idx_tracks_recording_mbid_cov", `CREATE INDEX IF NOT EXISTS idx_tracks_recording_mbid_cov ON tracks (recording_mbid) INCLUDE (release_mbid)`},
 	{"idx_releases_norm_title_trgm", `CREATE INDEX IF NOT EXISTS idx_releases_norm_title_trgm ON releases USING GIN (norm_title gin_trgm_ops)`},
 	{"idx_releases_norm_artist_trgm", `CREATE INDEX IF NOT EXISTS idx_releases_norm_artist_trgm ON releases USING GIN (norm_artist gin_trgm_ops)`},
 	{"idx_recordings_norm_title_trgm", `CREATE INDEX IF NOT EXISTS idx_recordings_norm_title_trgm ON recordings USING GIN (norm_title gin_trgm_ops)`},
@@ -1109,8 +1109,10 @@ func parseYear(dateStr string) *int {
 }
 
 func preferRecording(cand, existing recordingRow) bool {
-	if strings.EqualFold(cand.primaryType, "Album") && !strings.EqualFold(existing.primaryType, "Album") {
-		return true
+	candAlbum := strings.EqualFold(cand.primaryType, "Album")
+	existAlbum := strings.EqualFold(existing.primaryType, "Album")
+	if candAlbum != existAlbum {
+		return candAlbum
 	}
 	if len(cand.isrcs) > len(existing.isrcs) {
 		return true

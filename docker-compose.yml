@@ -2,12 +2,13 @@ services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    shm_size: 2g
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-tacet}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tacet}
       POSTGRES_DB: ${POSTGRES_DB:-tacet_resolver}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     command:
@@ -26,6 +27,10 @@ services:
       - max_wal_size=8GB
       - -c
       - checkpoint_completion_target=0.9
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - jit=off
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tacet} -d ${POSTGRES_DB:-tacet_resolver}"]
       interval: 5s
@@ -39,7 +44,7 @@ services:
     security_opt:
       - seccomp:unconfined
     ports:
-      - "${FPINDEX_PORT:-6080}:8080"
+      - "127.0.0.1:${FPINDEX_PORT:-6080}:8080"
     volumes:
       - fpindex_data:/var/lib/fpindex
     healthcheck:
@@ -52,7 +57,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: resolver
     restart: unless-stopped
+    stop_grace_period: 40s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -63,13 +75,18 @@ services:
       DATABASE_URL: "postgres://${POSTGRES_USER:-tacet}:${POSTGRES_PASSWORD:-tacet}@postgres:5432/${POSTGRES_DB:-tacet_resolver}?sslmode=disable"
       FPINDEX_URL: "http://acoustid-index:8080"
       FPINDEX_NAME: "${FPINDEX_NAME:-main}"
-      AUTO_MIGRATE: "true"
+      AUTO_MIGRATE: "${AUTO_MIGRATE:-true}"
+      DB_MAX_CONNS: "${DB_MAX_CONNS:-32}"
+      DB_MIN_CONNS: "${DB_MIN_CONNS:-4}"
+      DB_STATEMENT_TIMEOUT_MS: "${DB_STATEMENT_TIMEOUT_MS:-5000}"
       RATE_LIMIT_RPS: "${RATE_LIMIT_RPS:-0}"
       RATE_LIMIT_BURST: "${RATE_LIMIT_BURST:-0}"
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
+      API_KEY: "${API_KEY:-}"
     ports:
       - "${RESOLVER_PORT:-8080}:8080"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/v1/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/v1/readyz || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -78,8 +95,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: importer
     profiles: ["import"]
-    entrypoint: ["/usr/local/bin/tacet-importer"]
     depends_on:
       postgres:
         condition: service_healthy

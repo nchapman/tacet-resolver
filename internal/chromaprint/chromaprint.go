@@ -63,8 +63,8 @@ func DecodeRaw(raw []byte) (algorithm int, fp []int32, err error) {
 	if size == 0 {
 		return algorithm, nil, nil
 	}
-	// Sanity cap: even a 3-hour audio track has < 100k subfingerprints (~8/sec).
-	if size > 500_000 {
+	// Sanity cap: even a 3.5-hour audio track has < 100k subfingerprints (~8/sec).
+	if size > 100_000 {
 		return 0, nil, fmt.Errorf("%w: unreasonable length %d", ErrInvalidFingerprint, size)
 	}
 
@@ -190,7 +190,8 @@ func EncodeRaw(algorithm int, fp []int32) []byte {
 }
 
 // ExtractQuery extracts up to 120 unique 28-bit-masked query hashes from a raw
-// fingerprint, matching AcoustID's `acoustid_extract_query`.
+// fingerprint, matching AcoustID's `acoustid_extract_query` with leading-silence
+// invariance (offset is measured in non-silence frames).
 func ExtractQuery(fp []int32) []uint32 {
 	cleanSize := 0
 	for _, v := range fp {
@@ -212,18 +213,51 @@ func ExtractQuery(fp []int32) []uint32 {
 
 	query := make([]uint32, 0, queryLength)
 	seen := make(map[uint32]struct{}, queryLength)
-	for i := start; i < len(fp) && len(query) < queryLength; i++ {
-		if fp[i] == silenceHash {
+	cleanIdx := 0
+	for _, v := range fp {
+		if v == silenceHash {
 			continue
 		}
-		h := uint32(fp[i]) & queryMask
+		if cleanIdx < start {
+			cleanIdx++
+			continue
+		}
+		cleanIdx++
+		h := uint32(v) & queryMask
 		if _, exists := seen[h]; exists {
 			continue
 		}
 		seen[h] = struct{}{}
 		query = append(query, h)
+		if len(query) >= queryLength {
+			break
+		}
 	}
 	return query
+}
+
+// ExtractIndexHashes extracts up to 240 unique 28-bit-masked hashes starting
+// from the first non-silence frame for indexing in acoustid-index, providing
+// wider intro/offset tolerance than a symmetric 120-hash window.
+func ExtractIndexHashes(fp []int32) []uint32 {
+	const indexLength = 240
+	hashes := make([]uint32, 0, indexLength)
+	seen := make(map[uint32]struct{}, indexLength)
+	for _, v := range fp {
+		if v == silenceHash {
+			continue
+		}
+		h := uint32(v) & queryMask
+		if _, exists := seen[h]; exists {
+			continue
+		}
+		seen[h] = struct{}{}
+		hashes = append(hashes, h)
+		if len(hashes) >= indexLength {
+			break
+		}
+	}
+	return hashes
 }
 
 // Compare computes the similarity score in [0, 1] between two raw Chromaprint

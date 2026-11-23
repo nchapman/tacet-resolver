@@ -3,13 +3,17 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -20,9 +24,13 @@ import (
 )
 
 const (
-	maxRequestBodyBytes = 8 << 20 // 8 MiB
+	maxRequestBodyBytes = 1 << 20 // 1 MiB
 	maxAlbumTracks      = 250
 	maxBatchTracks      = 50
+	maxTextFieldBytes   = 512
+	maxIDFieldBytes     = 64
+	maxFingerprintBytes = 64 << 10 // 64 KiB
+	maxLimiterClients   = 10000
 )
 
 // Resolver defines the resolution operations exposed by the HTTP API.
@@ -36,6 +44,9 @@ type Config struct {
 	Version        string
 	RateLimitRPS   float64
 	RateLimitBurst int
+	TrustProxy     bool
+	APIKey         string
+	ReadinessCheck func(ctx context.Context) error
 	Logger         *slog.Logger
 }
 
@@ -45,13 +56,24 @@ type ErrorResponse struct {
 	Error string `json:"error"`
 }
 
+type clientLimiter struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
 // Server wraps the chi router and resolver backend.
 type Server struct {
-	router   chi.Router
-	resolver Resolver
-	version  string
-	logger   *slog.Logger
-	limiter  *rate.Limiter
+	router         chi.Router
+	resolver       Resolver
+	version        string
+	logger         *slog.Logger
+	readinessCheck func(ctx context.Context) error
+	apiKey         string
+
+	rateRPS   float64
+	rateBurst int
+	limitMu   sync.Mutex
+	limiters  map[string]*clientLimiter
 }
 
 // NewServer constructs the chi router with middleware and v1 endpoints.
@@ -65,34 +87,47 @@ func NewServer(res Resolver, cfg Config) *Server {
 		version = "dev"
 	}
 
-	var limiter *rate.Limiter
-	if cfg.RateLimitRPS > 0 {
-		burst := cfg.RateLimitBurst
-		if burst <= 0 {
-			burst = max(1, int(cfg.RateLimitRPS))
-		}
-		limiter = rate.NewLimiter(rate.Limit(cfg.RateLimitRPS), burst)
+	burst := cfg.RateLimitBurst
+	if cfg.RateLimitRPS > 0 && burst <= 0 {
+		burst = max(1, int(cfg.RateLimitRPS))
 	}
 
 	s := &Server{
-		resolver: res,
-		version:  version,
-		logger:   logger,
-		limiter:  limiter,
+		resolver:       res,
+		version:        version,
+		logger:         logger,
+		readinessCheck: cfg.ReadinessCheck,
+		apiKey:         cfg.APIKey,
+		rateRPS:        cfg.RateLimitRPS,
+		rateBurst:      burst,
+		limiters:       make(map[string]*clientLimiter),
 	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	if cfg.TrustProxy {
+		r.Use(middleware.RealIP)
+	}
 	r.Use(s.slogMiddleware)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(30 * time.Second))
 
+	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+	})
+
 	r.Route("/v1", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
+		r.Get("/readyz", s.handleReadyz)
 
 		r.Group(func(r chi.Router) {
-			if s.limiter != nil {
+			if s.apiKey != "" {
+				r.Use(s.apiKeyMiddleware)
+			}
+			if s.rateRPS > 0 {
 				r.Use(s.rateLimitMiddleware)
 			}
 			r.Post("/resolve/album", s.handleResolveAlbum)
@@ -116,10 +151,26 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if s.readinessCheck != nil {
+		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.readinessCheck(pingCtx); err != nil {
+			s.logger.Warn("readiness check failed", "error", err)
+			writeError(w, http.StatusServiceUnavailable, "not_ready", "database is not ready")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ready",
+		"version": s.version,
+	})
+}
+
 func (s *Server) handleResolveAlbum(w http.ResponseWriter, r *http.Request) {
 	var req resolver.AlbumResolveRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	if status, code, msg := decodeJSON(w, r, &req); status != 0 {
+		writeError(w, status, code, msg)
 		return
 	}
 	if err := validateAlbumRequest(req); err != nil {
@@ -129,6 +180,10 @@ func (s *Server) handleResolveAlbum(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.resolver.ResolveAlbum(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			writeError(w, http.StatusGatewayTimeout, "timeout", "request timed out")
+			return
+		}
 		s.logger.Error("resolve album failed", "error", err, "request_id", middleware.GetReqID(r.Context()))
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to resolve album")
 		return
@@ -138,8 +193,8 @@ func (s *Server) handleResolveAlbum(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleResolveTracks(w http.ResponseWriter, r *http.Request) {
 	var req resolver.TrackBatchResolveRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	if status, code, msg := decodeJSON(w, r, &req); status != 0 {
+		writeError(w, status, code, msg)
 		return
 	}
 	if err := validateTrackBatchRequest(req); err != nil {
@@ -149,6 +204,10 @@ func (s *Server) handleResolveTracks(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.resolver.ResolveTracks(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			writeError(w, http.StatusGatewayTimeout, "timeout", "request timed out")
+			return
+		}
 		s.logger.Error("resolve tracks failed", "error", err, "request_id", middleware.GetReqID(r.Context()))
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to resolve tracks")
 		return
@@ -156,15 +215,70 @@ func (s *Server) handleResolveTracks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) apiKeyMiddleware(next http.Handler) http.Handler {
+	expected := []byte(s.apiKey)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if token == "" {
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+				token = strings.TrimSpace(auth[7:])
+			}
+		}
+		if subtle.ConstantTimeCompare([]byte(token), expected) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing API key")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.limiter.Allow() {
+		key := clientIP(r)
+		if !s.getLimiter(key).Allow() {
 			w.Header().Set("Retry-After", strconv.Itoa(1))
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded; retry shortly")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) getLimiter(key string) *rate.Limiter {
+	now := time.Now()
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+
+	if cl, ok := s.limiters[key]; ok {
+		cl.lastSeen = now
+		return cl.limiter
+	}
+	if len(s.limiters) >= maxLimiterClients {
+		cutoff := now.Add(-5 * time.Minute)
+		for k, cl := range s.limiters {
+			if cl.lastSeen.Before(cutoff) {
+				delete(s.limiters, k)
+			}
+		}
+		// If still full under heavy unique-IP load, evict one arbitrary entry.
+		if len(s.limiters) >= maxLimiterClients {
+			for k := range s.limiters {
+				delete(s.limiters, k)
+				break
+			}
+		}
+	}
+	lim := rate.NewLimiter(rate.Limit(s.rateRPS), s.rateBurst)
+	s.limiters[key] = &clientLimiter{limiter: lim, lastSeen: now}
+	return lim
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
 }
 
 func (s *Server) slogMiddleware(next http.Handler) http.Handler {
@@ -182,23 +296,38 @@ func (s *Server) slogMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) (status int, code, msg string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return errors.New("request body is required")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, "payload_too_large", fmt.Sprintf("request body exceeds %d bytes", maxRequestBodyBytes)
 		}
-		return fmt.Errorf("invalid JSON payload: %w", err)
+		if errors.Is(err, io.EOF) {
+			return http.StatusBadRequest, "invalid_request", "request body is required"
+		}
+		return http.StatusBadRequest, "invalid_request", "malformed JSON request body"
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("request body must contain a single JSON object")
+		return http.StatusBadRequest, "invalid_request", "request body must contain a single JSON object"
 	}
-	return nil
+	return 0, "", ""
 }
 
 func validateAlbumRequest(req resolver.AlbumResolveRequest) error {
+	if len(req.Artist) > maxTextFieldBytes {
+		return fmt.Errorf("artist exceeds %d bytes", maxTextFieldBytes)
+	}
+	if len(req.Album) > maxTextFieldBytes {
+		return fmt.Errorf("album exceeds %d bytes", maxTextFieldBytes)
+	}
+	if len(req.UPC) > maxIDFieldBytes {
+		return fmt.Errorf("upc exceeds %d bytes", maxIDFieldBytes)
+	}
+	if id := strings.TrimSpace(req.ReleaseMBID); id != "" && !isValidUUID(id) {
+		return errors.New("releaseMbid must be a valid UUID")
+	}
 	if len(req.Tracks) == 0 {
 		return errors.New("tracks must contain at least 1 item")
 	}
@@ -238,8 +367,45 @@ func validateTracks(tracks []resolver.TrackInput) error {
 		if tr.DurationSec != nil && *tr.DurationSec < 0 {
 			return fmt.Errorf("tracks[%d].durationSec must be >= 0", i)
 		}
+		if len(tr.Title) > maxTextFieldBytes {
+			return fmt.Errorf("tracks[%d].title exceeds %d bytes", i, maxTextFieldBytes)
+		}
+		if len(tr.Artist) > maxTextFieldBytes {
+			return fmt.Errorf("tracks[%d].artist exceeds %d bytes", i, maxTextFieldBytes)
+		}
+		if len(tr.Album) > maxTextFieldBytes {
+			return fmt.Errorf("tracks[%d].album exceeds %d bytes", i, maxTextFieldBytes)
+		}
+		if len(tr.ISRC) > maxIDFieldBytes {
+			return fmt.Errorf("tracks[%d].isrc exceeds %d bytes", i, maxIDFieldBytes)
+		}
+		if len(tr.Fingerprint) > maxFingerprintBytes {
+			return fmt.Errorf("tracks[%d].fingerprint exceeds %d bytes", i, maxFingerprintBytes)
+		}
+		if id := strings.TrimSpace(tr.RecordingMBID); id != "" && !isValidUUID(id) {
+			return fmt.Errorf("tracks[%d].recordingMbid must be a valid UUID", i)
+		}
 	}
 	return nil
+}
+
+func isValidUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
