@@ -454,7 +454,7 @@ func (imp *AcoustIDImporter) importFingerprintFile(ctx context.Context, path str
 				if len(link.mbids) == 0 || len(doc.Fingerprint) == 0 {
 					continue
 				}
-				compressed := chromaprint.EncodeRaw(1, doc.Fingerprint)
+				compressed := chromaprint.EncodeRaw(1, chromaprint.Truncate(doc.Fingerprint, chromaprint.MaxStoredSubfingerprints))
 				filtered = append(filtered, []any{doc.ID, link.trackID, doc.Length, compressed, link.mbids})
 			}
 
@@ -703,6 +703,153 @@ func (imp *AcoustIDImporter) PruneFingerprints(ctx context.Context, maxPerTrack,
 	deleted := tag.RowsAffected()
 	imp.logger.Info("pruned redundant fingerprints", "deleted", deleted, "max_per_track", maxPerTrack, "max_per_recording", maxPerRecording)
 	return deleted, nil
+}
+
+// CompactFingerprints rewrites acoustid_fingerprints into a fresh table with
+// every fingerprint truncated to at most maxFrames subfingerprints (default
+// chromaprint.MaxStoredSubfingerprints = 480, ~60s), eliminating Postgres TOAST
+// storage and dead-tuple bloat, then atomically swaps the tables.
+func (imp *AcoustIDImporter) CompactFingerprints(ctx context.Context, maxFrames int) (int64, error) {
+	if maxFrames <= 0 {
+		maxFrames = chromaprint.MaxStoredSubfingerprints
+	}
+
+	if _, err := imp.pool.Exec(ctx, `DROP TABLE IF EXISTS acoustid_fingerprints_compact`); err != nil {
+		return 0, fmt.Errorf("drop staging table: %w", err)
+	}
+	if _, err := imp.pool.Exec(ctx, `
+		CREATE TABLE acoustid_fingerprints_compact (
+			id              BIGINT NOT NULL,
+			track_id        BIGINT NOT NULL,
+			duration_sec    INTEGER NOT NULL,
+			fingerprint     BYTEA NOT NULL,
+			recording_mbids UUID[] NOT NULL DEFAULT '{}'
+		)
+	`); err != nil {
+		return 0, fmt.Errorf("create staging table: %w", err)
+	}
+
+	const pageSize = 10000
+	var lastID int64
+	var total int64
+
+	type rawRow struct {
+		id      int64
+		trackID int64
+		dur     int
+		fp      []byte
+		mbids   []string
+	}
+
+	for {
+		rows, err := imp.pool.Query(ctx, `
+			SELECT id, track_id, duration_sec, fingerprint, recording_mbids::text[]
+			FROM acoustid_fingerprints
+			WHERE id > $1
+			ORDER BY id ASC
+			LIMIT $2
+		`, lastID, pageSize)
+		if err != nil {
+			return total, fmt.Errorf("read batch after id %d: %w", lastID, err)
+		}
+
+		batch := make([]rawRow, 0, pageSize)
+		for rows.Next() {
+			var r rawRow
+			if err := rows.Scan(&r.id, &r.trackID, &r.dur, &r.fp, &r.mbids); err != nil {
+				rows.Close()
+				return total, err
+			}
+			lastID = r.id
+			batch = append(batch, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return total, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		// Decode, truncate, and re-encode in parallel across workers.
+		out := make([][]any, len(batch))
+		var wg sync.WaitGroup
+		workers := imp.workers
+		if workers > len(batch) {
+			workers = len(batch)
+		}
+		chunkSize := (len(batch) + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			lo := w * chunkSize
+			if lo >= len(batch) {
+				break
+			}
+			hi := lo + chunkSize
+			if hi > len(batch) {
+				hi = len(batch)
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				for i := start; i < end; i++ {
+					r := batch[i]
+					fpBytes := r.fp
+					if alg, dec, err := chromaprint.DecodeRaw(r.fp); err == nil && len(dec) > maxFrames {
+						fpBytes = chromaprint.EncodeRaw(alg, dec[:maxFrames])
+					}
+					out[i] = []any{r.id, r.trackID, r.dur, fpBytes, r.mbids}
+				}
+			}(lo, hi)
+		}
+		wg.Wait()
+
+		tx, err := imp.pool.Begin(ctx)
+		if err != nil {
+			return total, err
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
+			_ = tx.Rollback(ctx)
+			return total, err
+		}
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"acoustid_fingerprints_compact"}, []string{
+			"id", "track_id", "duration_sec", "fingerprint", "recording_mbids",
+		}, pgx.CopyFromRows(out)); err != nil {
+			_ = tx.Rollback(ctx)
+			return total, fmt.Errorf("copy compacted batch: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return total, err
+		}
+
+		total += int64(len(batch))
+		if total%500000 == 0 {
+			imp.logger.Info("compacted acoustid fingerprints", "rows", total, "last_id", lastID)
+		}
+	}
+
+	imp.logger.Info("building primary key on compacted acoustid_fingerprints", "rows", total)
+	if _, err := imp.pool.Exec(ctx, `ALTER TABLE acoustid_fingerprints_compact ADD PRIMARY KEY (id)`); err != nil {
+		return total, fmt.Errorf("add pk: %w", err)
+	}
+
+	tx, err := imp.pool.Begin(ctx)
+	if err != nil {
+		return total, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DROP TABLE acoustid_fingerprints`); err != nil {
+		return total, fmt.Errorf("drop old table: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE acoustid_fingerprints_compact RENAME TO acoustid_fingerprints`); err != nil {
+		return total, fmt.Errorf("rename compacted table: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return total, err
+	}
+	_, _ = imp.pool.Exec(ctx, `ANALYZE acoustid_fingerprints`)
+
+	imp.logger.Info("completed acoustid_fingerprints compaction", "rows", total, "max_frames", maxFrames)
+	return total, nil
 }
 
 // refreshFingerprintMBIDs updates acoustid_fingerprints.recording_mbids from

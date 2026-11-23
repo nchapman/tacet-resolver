@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nchapman/tacet-resolver/internal/chromaprint"
 	"github.com/nchapman/tacet-resolver/internal/db"
 	"github.com/nchapman/tacet-resolver/internal/fpindex"
 	"github.com/nchapman/tacet-resolver/internal/importer"
@@ -222,6 +223,23 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "compact-fingerprints":
+		fs := flag.NewFlagSet("compact-fingerprints", flag.ExitOnError)
+		maxFrames := fs.Int("max-frames", chromaprint.MaxStoredSubfingerprints, "Maximum Chromaprint subfingerprints to retain (480 ≈ 60s)")
+		_ = fs.Parse(args)
+
+		if err := db.Migrate(ctx, pool); err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+		aidImp := importer.NewAcoustIDImporter(pool, nil, 10000, logger)
+		rows, err := aidImp.CompactFingerprints(ctx, *maxFrames)
+		if err != nil {
+			logger.Error("compact-fingerprints failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("compact-fingerprints complete", "rows", rows, "max_frames", *maxFrames)
+
 	case "prune-fingerprints":
 		fs := flag.NewFlagSet("prune-fingerprints", flag.ExitOnError)
 		maxPerTrack := fs.Int("max-per-track", 1, "Maximum fingerprints to keep per AcoustID track_id")
@@ -248,12 +266,13 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `Usage: tacet-importer <command> [flags]
 
 Commands:
-  migrate             Apply Postgres schema migrations
-  mb                  Import MusicBrainz JSONL dumps (--release, --artist, --recording)
-  acoustid            Import AcoustID daily .jsonl.gz dumps from a local dir (--dir)
-  acoustid-sync       Two-phase rolling-window sync directly from data.acoustid.org
-  sync-fpindex        Push MBID-linked fingerprints from Postgres into acoustid-index
-  prune-fingerprints  Keep only the highest-consensus fingerprints per track/recording`)
+  migrate               Apply Postgres schema migrations
+  mb                    Import MusicBrainz JSONL dumps (--release, --artist, --recording)
+  acoustid              Import AcoustID daily .jsonl.gz dumps from a local dir (--dir)
+  acoustid-sync         Two-phase rolling-window sync directly from data.acoustid.org
+  sync-fpindex          Push MBID-linked fingerprints from Postgres into acoustid-index
+  prune-fingerprints    Keep only the highest-consensus fingerprints per track/recording
+  compact-fingerprints  Truncate stored Chromaprints to --max-frames (default 480 ≈ 60s) and rebuild table inline`)
 }
 
 func envOrDefault(key, fallback string) string {

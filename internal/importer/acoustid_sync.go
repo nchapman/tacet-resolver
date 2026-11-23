@@ -443,7 +443,7 @@ func (imp *AcoustIDImporter) importFingerprintFileKeepSet(ctx context.Context, p
 				if len(info.mbids) == 0 || len(doc.Fingerprint) == 0 {
 					continue
 				}
-				compressed := chromaprint.EncodeRaw(1, doc.Fingerprint)
+				compressed := chromaprint.EncodeRaw(1, chromaprint.Truncate(doc.Fingerprint, chromaprint.MaxStoredSubfingerprints))
 				filtered = append(filtered, []any{doc.ID, info.trackID, doc.Length, compressed, info.mbids})
 			}
 
