@@ -211,6 +211,7 @@ var secondaryIndexDrops = []string{
 	`DROP INDEX IF EXISTS idx_releases_norm_title_trgm`,
 	`DROP INDEX IF EXISTS idx_releases_norm_artist_trgm`,
 	`DROP INDEX IF EXISTS idx_artists_norm_name_gist`,
+	`DROP INDEX IF EXISTS idx_artists_norm_name_trgm`,
 	`DROP INDEX IF EXISTS idx_recordings_norm_artist_title`,
 	`DROP INDEX IF EXISTS idx_recordings_norm_title_trgm`,
 	`DROP INDEX IF EXISTS idx_recordings_norm_artist_trgm`,
@@ -228,7 +229,7 @@ var secondaryIndexCreates = []struct {
 	{"idx_releases_norm_title", `CREATE INDEX IF NOT EXISTS idx_releases_norm_title ON releases (norm_title) WHERE norm_title <> ''`},
 	{"idx_recordings_norm_artist_title", `CREATE INDEX IF NOT EXISTS idx_recordings_norm_artist_title ON recordings (norm_artist, norm_title)`},
 	{"idx_tracks_recording_mbid_cov", `CREATE INDEX IF NOT EXISTS idx_tracks_recording_mbid_cov ON tracks (recording_mbid) INCLUDE (release_mbid)`},
-	{"idx_artists_norm_name_gist", `CREATE INDEX IF NOT EXISTS idx_artists_norm_name_gist ON artists USING gist (norm_name gist_trgm_ops(siglen=64)) WHERE norm_name <> ''`},
+	{"idx_artists_norm_name_trgm", `CREATE INDEX IF NOT EXISTS idx_artists_norm_name_trgm ON artists USING gin (norm_name gin_trgm_ops) WITH (fastupdate = off) WHERE norm_name <> ''`},
 }
 
 // DropSecondaryIndexes removes secondary and GIN trigram indexes prior to a

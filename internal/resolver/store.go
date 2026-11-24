@@ -646,8 +646,9 @@ func (s *PostgresStore) searchRecordingsByArtists(ctx context.Context, normArtis
 	return res, nil
 }
 
-// findSimilarArtists performs a true KNN GiST trigram lookup on the compact
-// artists table (3M rows) with a 500ms statement_timeout cap.
+// findSimilarArtists performs a bounded GIN trigram lookup on the compact
+// artists table (3M rows) with high similarity threshold (0.45),
+// gin_fuzzy_search_limit=500, and a 300ms statement_timeout cap.
 func (s *PostgresStore) findSimilarArtists(ctx context.Context, normArtist string, limit int) ([]string, error) {
 	if normArtist == "" || isGenericArtist(normArtist) || utf8.RuneCountInString(normArtist) < 3 {
 		return nil, nil
@@ -657,20 +658,23 @@ func (s *PostgresStore) findSimilarArtists(ctx context.Context, normArtist strin
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '500ms'`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL pg_trgm.similarity_threshold = 0.45`); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL gin_fuzzy_search_limit = 500`); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '300ms'`); err != nil {
 		return nil, err
 	}
 	rows, err := tx.Query(ctx, `
-		WITH knn AS (
-			SELECT norm_name, similarity(norm_name, $1) AS sim
+		SELECT norm_name
+		FROM (
+			SELECT DISTINCT norm_name, similarity(norm_name, $1) AS sim
 			FROM artists
-			WHERE norm_name <> ''
-			ORDER BY norm_name <-> $1
-			LIMIT 20
-		)
-		SELECT DISTINCT norm_name
-		FROM knn
-		WHERE sim >= 0.45
+			WHERE norm_name <> '' AND norm_name % $1
+		) s
+		ORDER BY sim DESC
 		LIMIT $2
 	`, normArtist, limit)
 	if err != nil {
