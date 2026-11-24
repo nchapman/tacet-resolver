@@ -69,6 +69,17 @@ services:
     http:
       port: 8080
       health: /v1/readyz
+      cache: false
+      rate_limit:
+        - path: /v1/resolve/album
+          requests: 300
+          window: 1m
+        - path: /v1/resolve/tracks
+          requests: 120
+          window: 1m
+        - path: /*
+          requests: 600
+          window: 1m
     jobs:
       acoustid-sync:
         command: ["/usr/local/bin/tacet-importer", "acoustid-sync"]
