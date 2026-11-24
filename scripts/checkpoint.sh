@@ -5,7 +5,7 @@ set -euo pipefail
 # (MusicBrainz + pruned 60s AcoustID fingerprints + import_state watermarks).
 #
 # Usage:
-#   ./scripts/checkpoint.sh export [out_dir] [--runtime-only] [--jobs N]
+#   ./scripts/checkpoint.sh export [out_dir] [--acoustid-only] [--runtime-only] [--jobs N]
 #   ./scripts/checkpoint.sh restore <in_dir> [--jobs N] [--sync-fpindex]
 
 PG_USER="${POSTGRES_USER:-tacet}"
@@ -14,8 +14,11 @@ PG_DB="${POSTGRES_DB:-tacet_resolver}"
 usage() {
   cat <<'EOF'
 Usage:
-  ./scripts/checkpoint.sh export [out_dir] [--runtime-only] [--jobs N]
+  ./scripts/checkpoint.sh export [out_dir] [--acoustid-only] [--runtime-only] [--jobs N]
       Export a parallel zstd-compressed Postgres directory checkpoint.
+      --acoustid-only Export only AcoustID tables + import_state watermarks (~27 GB;
+                      ideal permanent checkpoint since MusicBrainz is refreshed from
+                      fresh JSON dumps).
       --runtime-only  Exclude importer-only staging tables (acoustid_track_mbids,
                       acoustid_track_fingerprints; saves ~7.8 GB). Omit for a full
                       checkpoint that supports daily `tacet-importer acoustid-sync`.
@@ -36,6 +39,7 @@ shift
 case "$CMD" in
   export)
     OUT_DIR="./data/checkpoints/tacet-$(date -u +%Y%m%d-%H%M%S)"
+    ACOUSTID_ONLY=false
     RUNTIME_ONLY=false
     JOBS=8
 
@@ -45,6 +49,7 @@ case "$CMD" in
     fi
     while [[ $# -gt 0 ]]; do
       case "$1" in
+        --acoustid-only) ACOUSTID_ONLY=true; shift ;;
         --runtime-only) RUNTIME_ONLY=true; shift ;;
         --jobs) JOBS="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; usage ;;
@@ -55,13 +60,18 @@ case "$CMD" in
     ABS_OUT="$(cd "$OUT_DIR" && pwd)"
     CONTAINER_TMP="/tmp/tacet-checkpoint-export"
 
-    EXCLUDE_ARGS=()
-    if [[ "$RUNTIME_ONLY" == "true" ]]; then
-      EXCLUDE_ARGS+=(--exclude-table-data=public.acoustid_track_mbids)
-      EXCLUDE_ARGS+=(--exclude-table-data=public.acoustid_track_fingerprints)
+    SCOPE_ARGS=()
+    if [[ "$ACOUSTID_ONLY" == "true" ]]; then
+      SCOPE_ARGS+=(-t public.acoustid_fingerprints -t public.import_state)
+      if [[ "$RUNTIME_ONLY" != "true" ]]; then
+        SCOPE_ARGS+=(-t public.acoustid_track_mbids -t public.acoustid_track_fingerprints)
+      fi
+    elif [[ "$RUNTIME_ONLY" == "true" ]]; then
+      SCOPE_ARGS+=(--exclude-table-data=public.acoustid_track_mbids)
+      SCOPE_ARGS+=(--exclude-table-data=public.acoustid_track_fingerprints)
     fi
 
-    echo "==> Exporting Postgres checkpoint to ${ABS_OUT} (jobs=${JOBS}, runtime_only=${RUNTIME_ONLY})..."
+    echo "==> Exporting Postgres checkpoint to ${ABS_OUT} (jobs=${JOBS}, acoustid_only=${ACOUSTID_ONLY}, runtime_only=${RUNTIME_ONLY})..."
     docker compose exec -T postgres sh -lc "rm -rf '${CONTAINER_TMP}' && mkdir -p '${CONTAINER_TMP}'"
     docker compose exec -T postgres pg_dump \
       -U "$PG_USER" \
@@ -71,7 +81,7 @@ case "$CMD" in
       --compress=zstd:3 \
       --no-owner \
       --no-acl \
-      "${EXCLUDE_ARGS[@]}" \
+      "${SCOPE_ARGS[@]}" \
       -f "$CONTAINER_TMP"
 
     docker compose cp "postgres:${CONTAINER_TMP}/." "$ABS_OUT/"
@@ -80,6 +90,7 @@ case "$CMD" in
     {
       echo "created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       echo "git_commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+      echo "acoustid_only=${ACOUSTID_ONLY}"
       echo "runtime_only=${RUNTIME_ONLY}"
       echo ""
       echo "=== import_state ==="
