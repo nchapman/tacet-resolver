@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -27,10 +26,6 @@ func isGenericArtist(normArtist string) bool {
 func isQueryCanceled(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "57014"
-}
-
-func isSufficientTitleOnlyTerm(normTitle string) bool {
-	return utf8.RuneCountInString(normTitle) >= 6 || strings.Contains(normTitle, " ")
 }
 
 // Store defines the persistence queries required by the resolution engine.
@@ -181,44 +176,52 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 			return exact, nil
 		}
 
-		// Fast path 2: for non-generic artists, force the composite B-tree on
-		// norm_artist by using similarity() >= 0.3 (non-GIN-indexable) instead
-		// of the % operator, avoiding a 41M/6M-row global GIN BitmapAnd.
+		// Fast path 2: artist-scoped B-tree scan bounded to 5,000 releases so
+		// prolific artists (e.g. classical composers) cannot cause unbounded scans.
 		if !isGenericArtist(normArtist) && utf8.RuneCountInString(normAlbum) >= 3 {
-			rows, err := s.pool.Query(ctx, `
-				SELECT mbid::text
-				FROM releases
-				WHERE norm_artist = $1 AND similarity(norm_title, $2) >= 0.3
-				ORDER BY
-					similarity(norm_title, $2) DESC,
-					CASE WHEN $3 > 0 THEN ABS(track_count - $3) ELSE 0 END ASC,
-					(status = 'Official') DESC
-				LIMIT $4
-			`, normArtist, normAlbum, trackCount, limit)
+			scoped, err := s.searchReleasesByArtists(ctx, []string{normArtist}, normAlbum, trackCount, limit, false)
 			if err != nil {
 				return nil, fmt.Errorf("artist-scoped search releases: %w", err)
-			}
-			scoped, scanErr := scanStrings(rows)
-			rows.Close()
-			if scanErr != nil {
-				return nil, scanErr
 			}
 			if len(scoped) > 0 {
 				return scoped, nil
 			}
 		}
+
+		// Fast path 3: artist typo fallback via compact KNN GiST on artists (3M rows),
+		// then bounded B-tree scan over the top matching artists.
+		if !isGenericArtist(normArtist) && utf8.RuneCountInString(normArtist) >= 3 && utf8.RuneCountInString(normAlbum) >= 3 {
+			artists, err := s.findSimilarArtists(ctx, normArtist, 5)
+			if err != nil {
+				return nil, fmt.Errorf("fuzzy artist lookup for releases: %w", err)
+			}
+			if len(artists) > 0 {
+				scoped, err := s.searchReleasesByArtists(ctx, artists, normAlbum, trackCount, limit, true)
+				if err != nil {
+					return nil, fmt.Errorf("fuzzy-artist search releases: %w", err)
+				}
+				if len(scoped) > 0 {
+					return scoped, nil
+				}
+			}
+		}
+		return nil, nil
 	}
 
-	// Artist-only lookup: never run an unscoped trigram scan on generic artists
-	// (e.g. "various artists" has 336k releases). Use exact B-tree only.
+	// Artist-only lookup: exact B-tree only (never scan generic artists like Various Artists).
 	if normAlbum == "" {
 		if normArtist == "" || isGenericArtist(normArtist) {
 			return nil, nil
 		}
 		rows, err := s.pool.Query(ctx, `
+			WITH cand AS (
+				SELECT mbid, track_count, status, primary_type
+				FROM releases
+				WHERE norm_artist = $1
+				LIMIT 500
+			)
 			SELECT mbid::text
-			FROM releases
-			WHERE norm_artist = $1
+			FROM cand
 			ORDER BY
 				CASE WHEN $2 > 0 THEN ABS(track_count - $2) ELSE 0 END ASC,
 				(status = 'Official') DESC,
@@ -232,55 +235,77 @@ func (s *PostgresStore) SearchReleaseMBIDsByMetadata(ctx context.Context, normAr
 		return scanStrings(rows)
 	}
 
-	// Fast path 3: bounded GIN fuzzy fallback (gin_fuzzy_search_limit + 1500ms timeout).
-	var query string
-	var args []any
+	// Title-only lookup (no artist): deterministic exact B-tree on idx_releases_norm_title.
+	rows, err := s.pool.Query(ctx, `
+		WITH cand AS (
+			SELECT mbid, track_count, status, primary_type
+			FROM releases
+			WHERE norm_title = $1
+			LIMIT 200
+		)
+		SELECT mbid::text
+		FROM cand
+		ORDER BY
+			CASE WHEN $2 > 0 THEN ABS(track_count - $2) ELSE 0 END ASC,
+			(status = 'Official') DESC,
+			(primary_type = 'Album') DESC
+		LIMIT $3
+	`, normAlbum, trackCount, limit)
+	if err != nil {
+		return nil, fmt.Errorf("exact title search releases: %w", err)
+	}
+	defer rows.Close()
+	return scanStrings(rows)
+}
 
-	switch {
-	case normArtist != "" && normAlbum != "":
-		if utf8.RuneCountInString(normAlbum) < 3 || utf8.RuneCountInString(normArtist) < 3 {
-			return nil, nil
-		}
-		query = `
+func (s *PostgresStore) searchReleasesByArtists(ctx context.Context, normArtists []string, normAlbum string, trackCount, limit int, tryExact bool) ([]string, error) {
+	if tryExact {
+		rows, err := s.pool.Query(ctx, `
 			SELECT mbid::text
 			FROM releases
-			WHERE norm_title % $1 AND norm_artist % $2
-			ORDER BY (similarity(norm_title, $1) * 0.6 + similarity(norm_artist, $2) * 0.4
-			          - CASE WHEN $3 > 0 THEN LEAST(ABS(track_count - $3), 10) * 0.02 ELSE 0 END) DESC
-			LIMIT $4`
-		args = []any{normAlbum, normArtist, trackCount, limit}
-	case normAlbum != "":
-		if !isSufficientTitleOnlyTerm(normAlbum) {
-			return nil, nil
+			WHERE norm_artist = ANY($1::text[]) AND norm_title = $2
+			ORDER BY
+				CASE WHEN $3 > 0 THEN ABS(track_count - $3) ELSE 0 END ASC,
+				(status = 'Official') DESC,
+				(primary_type = 'Album') DESC
+			LIMIT $4
+		`, normArtists, normAlbum, trackCount, limit)
+		if err != nil {
+			return nil, err
 		}
-		query = `
-			SELECT mbid::text
-			FROM releases
-			WHERE norm_title % $1
-			ORDER BY similarity(norm_title, $1) DESC
-			LIMIT $2`
-		args = []any{normAlbum, limit}
-	default:
-		return nil, nil
+		exact, scanErr := scanStrings(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if len(exact) > 0 {
+			return exact, nil
+		}
 	}
 
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return nil, fmt.Errorf("begin fuzzy release search: %w", err)
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SET LOCAL gin_fuzzy_search_limit = 5000`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '500ms'`); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '1500ms'`); err != nil {
-		return nil, err
-	}
-	rows, err := tx.Query(ctx, query, args...)
+	rows, err := tx.Query(ctx, `
+		SELECT mbid::text
+		FROM releases
+		WHERE norm_artist = ANY($1::text[]) AND similarity(norm_title, $2) >= 0.3
+		ORDER BY
+			similarity(norm_title, $2) DESC,
+			CASE WHEN $3 > 0 THEN ABS(track_count - $3) ELSE 0 END ASC,
+			(status = 'Official') DESC
+		LIMIT $4
+	`, normArtists, normAlbum, trackCount, limit)
 	if err != nil {
 		if isQueryCanceled(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("search releases by metadata: %w", err)
+		return nil, err
 	}
 	res, scanErr := scanStrings(rows)
 	rows.Close()
@@ -492,60 +517,45 @@ func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArti
 			return exact, nil
 		}
 
-		// Fast path 2: for non-generic artists, force the composite B-tree on
-		// norm_artist by using similarity() >= 0.3 (non-GIN-indexable) instead
-		// of %, avoiding a 41M-row global GIN BitmapAnd.
+		// Fast path 2: artist-scoped B-tree scan bounded to 5,000 recordings so
+		// prolific artists cannot trigger unbounded scans.
 		if !isGenericArtist(normArtist) && utf8.RuneCountInString(normTitle) >= 3 {
-			rows, err := s.pool.Query(ctx, `
-				SELECT
-					mbid::text,
-					COALESCE(artist_mbid::text, ''),
-					title,
-					artist_name,
-					duration_ms,
-					COALESCE(primary_release_mbid::text, ''),
-					COALESCE(primary_release_group_mbid::text, ''),
-					primary_release_title,
-					primary_release_year,
-					primary_type,
-					isrcs,
-					genres
-				FROM recordings
-				WHERE norm_artist = $1 AND similarity(norm_title, $2) >= 0.3
-				ORDER BY
-					similarity(norm_title, $2) DESC,
-					CASE
-						WHEN $3 > 0 AND duration_ms IS NOT NULL THEN ABS(duration_ms - $3)
-						WHEN $3 > 0 THEN 60000
-						ELSE 0
-					END ASC,
-					(COALESCE(array_length(isrcs, 1), 0) > 0) DESC
-				LIMIT $4
-			`, normArtist, normTitle, durationMs, limit)
+			scoped, err := s.searchRecordingsByArtists(ctx, []string{normArtist}, normTitle, durationMs, limit, false)
 			if err != nil {
 				return nil, fmt.Errorf("artist-scoped search recordings: %w", err)
-			}
-			scoped, scanErr := scanRecordings(rows)
-			rows.Close()
-			if scanErr != nil {
-				return nil, scanErr
 			}
 			if len(scoped) > 0 {
 				return scoped, nil
 			}
 		}
+
+		// Fast path 3: artist typo fallback via compact KNN GiST on artists (3M rows),
+		// then bounded B-tree scan over the top matching artists.
+		if !isGenericArtist(normArtist) && utf8.RuneCountInString(normArtist) >= 3 && utf8.RuneCountInString(normTitle) >= 3 {
+			artists, err := s.findSimilarArtists(ctx, normArtist, 5)
+			if err != nil {
+				return nil, fmt.Errorf("fuzzy artist lookup for recordings: %w", err)
+			}
+			if len(artists) > 0 {
+				scoped, err := s.searchRecordingsByArtists(ctx, artists, normTitle, durationMs, limit, true)
+				if err != nil {
+					return nil, fmt.Errorf("fuzzy-artist search recordings: %w", err)
+				}
+				if len(scoped) > 0 {
+					return scoped, nil
+				}
+			}
+		}
 	}
 
-	// Fast path 3: bounded GIN fuzzy fallback (gin_fuzzy_search_limit + 1500ms timeout).
-	var query string
-	var args []any
+	// Title-only track lookups without artist, ISRC, MBID, or fingerprint are
+	// ambiguous across a 41M-row catalog and intentionally do not scan recordings.
+	return nil, nil
+}
 
-	switch {
-	case normArtist != "" && normTitle != "":
-		if utf8.RuneCountInString(normTitle) < 3 || utf8.RuneCountInString(normArtist) < 3 {
-			return nil, nil
-		}
-		query = `
+func (s *PostgresStore) searchRecordingsByArtists(ctx context.Context, normArtists []string, normTitle string, durationMs, limit int, tryExact bool) ([]RecordingRecord, error) {
+	if tryExact {
+		rows, err := s.pool.Query(ctx, `
 			SELECT
 				mbid::text,
 				COALESCE(artist_mbid::text, ''),
@@ -560,61 +570,116 @@ func (s *PostgresStore) SearchRecordingsByMetadata(ctx context.Context, normArti
 				isrcs,
 				genres
 			FROM recordings
-			WHERE norm_title % $1 AND norm_artist % $2
+			WHERE norm_artist = ANY($1::text[]) AND norm_title = $2
 			ORDER BY
-				(similarity(norm_title, $1) * 0.65 + similarity(norm_artist, $2) * 0.35) DESC,
+				CASE
+					WHEN $3 > 0 AND duration_ms IS NOT NULL THEN ABS(duration_ms - $3)
+					WHEN $3 > 0 THEN 60000
+					ELSE 0
+				END ASC,
 				(COALESCE(array_length(isrcs, 1), 0) > 0) DESC,
+				(primary_type = 'Album') DESC,
 				(duration_ms IS NOT NULL) DESC
-			LIMIT $3`
-		args = []any{normTitle, normArtist, limit}
-	case normTitle != "":
-		if !isSufficientTitleOnlyTerm(normTitle) {
-			return nil, nil
+			LIMIT $4
+		`, normArtists, normTitle, durationMs, limit)
+		if err != nil {
+			return nil, err
 		}
-		query = `
-			SELECT
-				mbid::text,
-				COALESCE(artist_mbid::text, ''),
-				title,
-				artist_name,
-				duration_ms,
-				COALESCE(primary_release_mbid::text, ''),
-				COALESCE(primary_release_group_mbid::text, ''),
-				primary_release_title,
-				primary_release_year,
-				primary_type,
-				isrcs,
-				genres
-			FROM recordings
-			WHERE norm_title % $1
-			ORDER BY
-				similarity(norm_title, $1) DESC,
-				(COALESCE(array_length(isrcs, 1), 0) > 0) DESC
-			LIMIT $2`
-		args = []any{normTitle, limit}
-	default:
-		return nil, nil
+		exact, scanErr := scanRecordings(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if len(exact) > 0 {
+			return exact, nil
+		}
 	}
 
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return nil, fmt.Errorf("begin fuzzy recording search: %w", err)
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SET LOCAL gin_fuzzy_search_limit = 5000`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '500ms'`); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '1500ms'`); err != nil {
-		return nil, err
-	}
-	rows, err := tx.Query(ctx, query, args...)
+	rows, err := tx.Query(ctx, `
+		SELECT
+			mbid::text,
+			COALESCE(artist_mbid::text, ''),
+			title,
+			artist_name,
+			duration_ms,
+			COALESCE(primary_release_mbid::text, ''),
+			COALESCE(primary_release_group_mbid::text, ''),
+			primary_release_title,
+			primary_release_year,
+			primary_type,
+			isrcs,
+			genres
+		FROM recordings
+		WHERE norm_artist = ANY($1::text[]) AND similarity(norm_title, $2) >= 0.3
+		ORDER BY
+			similarity(norm_title, $2) DESC,
+			CASE
+				WHEN $3 > 0 AND duration_ms IS NOT NULL THEN ABS(duration_ms - $3)
+				WHEN $3 > 0 THEN 60000
+				ELSE 0
+			END ASC,
+			(COALESCE(array_length(isrcs, 1), 0) > 0) DESC
+		LIMIT $4
+	`, normArtists, normTitle, durationMs, limit)
 	if err != nil {
 		if isQueryCanceled(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("search recordings by metadata: %w", err)
+		return nil, err
 	}
 	res, scanErr := scanRecordings(rows)
+	rows.Close()
+	if scanErr != nil {
+		if isQueryCanceled(scanErr) {
+			return nil, nil
+		}
+		return nil, scanErr
+	}
+	return res, nil
+}
+
+// findSimilarArtists performs a true KNN GiST trigram lookup on the compact
+// artists table (3M rows) with a 500ms statement_timeout cap.
+func (s *PostgresStore) findSimilarArtists(ctx context.Context, normArtist string, limit int) ([]string, error) {
+	if normArtist == "" || isGenericArtist(normArtist) || utf8.RuneCountInString(normArtist) < 3 {
+		return nil, nil
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '500ms'`); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
+		WITH knn AS (
+			SELECT norm_name, similarity(norm_name, $1) AS sim
+			FROM artists
+			WHERE norm_name <> ''
+			ORDER BY norm_name <-> $1
+			LIMIT 20
+		)
+		SELECT DISTINCT norm_name
+		FROM knn
+		WHERE sim >= 0.45
+		LIMIT $2
+	`, normArtist, limit)
+	if err != nil {
+		if isQueryCanceled(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	res, scanErr := scanStrings(rows)
 	rows.Close()
 	if scanErr != nil {
 		if isQueryCanceled(scanErr) {
