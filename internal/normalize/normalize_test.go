@@ -85,3 +85,22 @@ func TestJapaneseDakutenAndNFKCAndVersions(t *testing.T) {
 		t.Fatalf("expected Live mismatch to be penalized, got %f", sim)
 	}
 }
+
+func TestPreparedSimilarityMatchesTextSimilarity(t *testing.T) {
+	pairs := [][2]string{
+		{"Airbag", "Airbag (Live)"},
+		{"Airbag", "Airbag - Acoustic"},
+		{"Airbag (2017 Remaster)", "Airbag"},
+		{"Paranoid Android [Demo]", "Paranoid Android"},
+		{"Creep (Radio Edit)", "Creep (Remix)"},
+		{"People Everywhere", "Peopl Everywhere"},
+		{"", "Airbag"},
+	}
+	for _, p := range pairs {
+		want := TextSimilarity(p[0], p[1])
+		got := PreparedSimilarity(PrepareText(p[0]), PrepareText(p[1]))
+		if got != want {
+			t.Fatalf("PreparedSimilarity(%q, %q) = %f, want %f", p[0], p[1], got, want)
+		}
+	}
+}

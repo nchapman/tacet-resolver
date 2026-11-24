@@ -256,11 +256,27 @@ func TestResolveAlbumMultiSignal(t *testing.T) {
 	if len(resp.UnmatchedIndices) != 0 {
 		t.Fatalf("expected 0 unmatched tracks, got %v", resp.UnmatchedIndices)
 	}
-	if !slices.Contains(resp.MatchedBy, MatchSourceUPC) || !slices.Contains(resp.MatchedBy, MatchSourceFingerprint) || !slices.Contains(resp.MatchedBy, MatchSourceISRC) {
-		t.Fatalf("expected upc, fingerprint, and isrc in matchedBy, got %v", resp.MatchedBy)
+	// When UPC + ISRC + metadata already nail the album at >=0.88 confidence and
+	// >=80% track coverage, Stage 1 skips redundant anchor fingerprint RPCs.
+	if !slices.Contains(resp.MatchedBy, MatchSourceUPC) || !slices.Contains(resp.MatchedBy, MatchSourceISRC) {
+		t.Fatalf("expected upc and isrc in matchedBy, got %v", resp.MatchedBy)
 	}
 	if len(resp.Tracks) != 2 || resp.Tracks[0].RecordingMBID != "11111111-1111-1111-1111-111111111111" {
 		t.Fatalf("unexpected resolved tracks: %+v", resp.Tracks)
+	}
+
+	// Without UPC/titles, Stage 2 runs anchor fingerprints and resolves via fingerprint + isrc.
+	respFP, err := engine.ResolveAlbum(context.Background(), AlbumResolveRequest{
+		Tracks: []TrackInput{
+			{Index: 0, DurationSec: ptr(284.2), Fingerprint: encodedFP},
+			{Index: 1, DurationSec: ptr(383.0), ISRC: "GBAYE9701372"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveAlbum (FP fallback) error: %v", err)
+	}
+	if !respFP.Matched || !slices.Contains(respFP.MatchedBy, MatchSourceFingerprint) || !slices.Contains(respFP.MatchedBy, MatchSourceISRC) {
+		t.Fatalf("expected fingerprint + isrc match when UPC/titles absent, got matched=%v matchedBy=%v", respFP.Matched, respFP.MatchedBy)
 	}
 }
 

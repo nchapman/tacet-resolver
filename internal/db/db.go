@@ -56,6 +56,9 @@ func ConnectWithOptions(ctx context.Context, databaseURL string, opts PoolOption
 			cfg.ConnConfig.RuntimeParams = make(map[string]string)
 		}
 		cfg.ConnConfig.RuntimeParams["statement_timeout"] = fmt.Sprintf("%d", opts.StatementTimeout.Milliseconds())
+		cfg.ConnConfig.RuntimeParams["lock_timeout"] = "2000"
+		cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "30000"
+		cfg.ConnConfig.RuntimeParams["max_parallel_workers_per_gather"] = "0"
 	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)

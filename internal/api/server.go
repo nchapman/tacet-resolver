@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/time/rate"
 
 	"github.com/nchapman/tacet-resolver/internal/resolver"
@@ -180,7 +181,7 @@ func (s *Server) handleResolveAlbum(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.resolver.ResolveAlbum(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		if isTimeoutErr(r.Context(), err) {
 			writeError(w, http.StatusGatewayTimeout, "timeout", "request timed out")
 			return
 		}
@@ -204,7 +205,7 @@ func (s *Server) handleResolveTracks(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.resolver.ResolveTracks(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		if isTimeoutErr(r.Context(), err) {
 			writeError(w, http.StatusGatewayTimeout, "timeout", "request timed out")
 			return
 		}
@@ -213,6 +214,14 @@ func (s *Server) handleResolveTracks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func isTimeoutErr(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "57014"
 }
 
 func (s *Server) apiKeyMiddleware(next http.Handler) http.Handler {

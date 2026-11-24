@@ -280,10 +280,10 @@ func (imp *MusicBrainzImporter) RebuildSecondaryIndexes(ctx context.Context) err
 		}
 	}
 
-	imp.logger.Info("running ANALYZE on catalog tables")
+	imp.logger.Info("running VACUUM ANALYZE on catalog tables")
 	for _, tbl := range []string{"artists", "releases", "recordings", "tracks", "recording_isrcs"} {
-		if _, err := imp.pool.Exec(ctx, "ANALYZE "+tbl); err != nil {
-			return fmt.Errorf("analyze %s: %w", tbl, err)
+		if _, err := imp.pool.Exec(ctx, "VACUUM (ANALYZE) "+tbl); err != nil {
+			return fmt.Errorf("vacuum analyze %s: %w", tbl, err)
 		}
 	}
 
@@ -948,6 +948,7 @@ func (imp *MusicBrainzImporter) flushReleaseBatch(
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO tracks SELECT * FROM tmp_tracks
+			ORDER BY release_mbid, disc_num, track_num
 			ON CONFLICT (release_mbid, disc_num, track_num) DO UPDATE SET
 				recording_mbid = EXCLUDED.recording_mbid,
 				artist_mbid    = EXCLUDED.artist_mbid,

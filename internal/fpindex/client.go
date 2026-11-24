@@ -55,8 +55,9 @@ func NewClient(baseURL, indexName string) *Client {
 			Timeout:   3 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   100,
+		MaxConnsPerHost:       32,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 5 * time.Second,
 	}
@@ -80,7 +81,10 @@ func (c *Client) Health(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("fpindex health: status %d", resp.StatusCode)
 	}
@@ -146,8 +150,11 @@ func (c *Client) Search(ctx context.Context, hashes []uint32, limit int) ([]Sear
 		return nil, err
 	}
 
+	searchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
 	url := fmt.Sprintf("%s/%s/_search", c.baseURL, c.indexName)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(searchCtx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +165,10 @@ func (c *Client) Search(ctx context.Context, hashes []uint32, limit int) ([]Sear
 	if err != nil {
 		return nil, fmt.Errorf("fpindex search: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusServiceUnavailable {
 		// Index not yet created or still loading: degrade gracefully to no hits.

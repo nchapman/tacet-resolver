@@ -2,7 +2,7 @@ services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
-    shm_size: 2g
+    shm_size: 6g
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-tacet}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tacet}
@@ -14,11 +14,11 @@ services:
     command:
       - postgres
       - -c
-      - shared_buffers=2GB
+      - shared_buffers=4GB
       - -c
-      - effective_cache_size=8GB
+      - effective_cache_size=12GB
       - -c
-      - work_mem=64MB
+      - work_mem=16MB
       - -c
       - maintenance_work_mem=2GB
       - -c
@@ -30,7 +30,15 @@ services:
       - -c
       - random_page_cost=1.1
       - -c
+      - effective_io_concurrency=200
+      - -c
       - jit=off
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - track_io_timing=on
+      - -c
+      - log_min_duration_statement=250
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tacet} -d ${POSTGRES_DB:-tacet_resolver}"]
       interval: 5s

@@ -160,57 +160,77 @@ func BarcodeVariants(s string) []string {
 	return variants
 }
 
-// TextSimilarity computes a similarity score in [0, 1] between two raw or
-// normalized music strings using a blend of normalized Levenshtein similarity
-// and token Jaccard similarity.
-func TextSimilarity(a, b string) float64 {
-	na := Text(a)
-	nb := Text(b)
-	if na == "" || nb == "" {
+// PreparedText holds pre-normalized variants and version tags for a string so
+// repeated O(N*M) pairwise comparisons (e.g. album track alignment) avoid
+// re-running NFKC folding and regexes on every pair.
+type PreparedText struct {
+	norm      string
+	stripFeat string
+	stripEd   string
+	noThe     string
+	version   string
+}
+
+// PrepareText precomputes normalized representations of s for fast pairwise
+// similarity comparisons.
+func PrepareText(s string) PreparedText {
+	n := Text(s)
+	if n == "" {
+		return PreparedText{}
+	}
+	return PreparedText{
+		norm:      n,
+		stripFeat: StripFeat(s),
+		stripEd:   StripEdition(s),
+		noThe:     strings.TrimPrefix(n, "the "),
+		version:   detectVersionTag(s),
+	}
+}
+
+// PreparedSimilarity computes the exact same similarity score in [0, 1] as
+// TextSimilarity using precomputed PreparedText values.
+func PreparedSimilarity(a, b PreparedText) float64 {
+	if a.norm == "" || b.norm == "" {
 		return 0
 	}
-	if na == nb {
+	if a.norm == b.norm {
 		return 1
 	}
 
-	sim := blendSimilarity(na, nb)
+	sim := blendSimilarity(a.norm, b.norm)
 
-	// Also check feat-stripped titles; slight discount if they only match without feat.
-	sa := StripFeat(a)
-	sb := StripFeat(b)
-	if sa != "" && sb != "" && (sa != na || sb != nb) {
-		strippedSim := blendSimilarity(sa, sb) * 0.96
+	if a.stripFeat != "" && b.stripFeat != "" && (a.stripFeat != a.norm || b.stripFeat != b.norm) {
+		strippedSim := blendSimilarity(a.stripFeat, b.stripFeat) * 0.96
 		if strippedSim > sim {
 			sim = strippedSim
 		}
 	}
 
-	// Also check benign edition-stripped titles ("Airbag (2017 Remaster)" vs "Airbag").
-	ea := StripEdition(a)
-	eb := StripEdition(b)
-	if ea != "" && eb != "" && (ea != na || eb != nb) {
-		edSim := blendSimilarity(ea, eb) * 0.98
+	if a.stripEd != "" && b.stripEd != "" && (a.stripEd != a.norm || b.stripEd != b.norm) {
+		edSim := blendSimilarity(a.stripEd, b.stripEd) * 0.98
 		if edSim > sim {
 			sim = edSim
 		}
 	}
 
-	// Handle leading "the " differences ("Beatles" vs "The Beatles").
-	ta := strings.TrimPrefix(na, "the ")
-	tb := strings.TrimPrefix(nb, "the ")
-	if ta != "" && tb != "" && (ta != na || tb != nb) {
-		theSim := blendSimilarity(ta, tb) * 0.98
+	if a.noThe != "" && b.noThe != "" && (a.noThe != a.norm || b.noThe != b.norm) {
+		theSim := blendSimilarity(a.noThe, b.noThe) * 0.98
 		if theSim > sim {
 			sim = theSim
 		}
 	}
 
-	// Penalize version-changing mismatches (e.g. studio vs Live/Instrumental/Karaoke).
-	if VersionConflict(a, b) {
+	if a.version != b.version {
 		sim *= 0.80
 	}
-
 	return sim
+}
+
+// TextSimilarity computes a similarity score in [0, 1] between two raw or
+// normalized music strings using a blend of normalized Levenshtein similarity
+// and token Jaccard similarity.
+func TextSimilarity(a, b string) float64 {
+	return PreparedSimilarity(PrepareText(a), PrepareText(b))
 }
 
 func blendSimilarity(a, b string) float64 {

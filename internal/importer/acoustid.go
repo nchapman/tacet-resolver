@@ -843,6 +843,9 @@ func (imp *AcoustIDImporter) CompactFingerprints(ctx context.Context, maxFrames 
 	if _, err := tx.Exec(ctx, `ALTER TABLE acoustid_fingerprints_compact RENAME TO acoustid_fingerprints`); err != nil {
 		return total, fmt.Errorf("rename compacted table: %w", err)
 	}
+	if _, err := tx.Exec(ctx, `ALTER INDEX acoustid_fingerprints_compact_pkey RENAME TO acoustid_fingerprints_pkey`); err != nil {
+		return total, fmt.Errorf("rename compacted pkey: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return total, err
 	}
