@@ -256,6 +256,42 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "mb-sync":
+		fs := flag.NewFlagSet("mb-sync", flag.ExitOnError)
+		baseURL := fs.String("base-url", "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps", "MusicBrainz JSON dump base URL")
+		scratchDir := fs.String("scratch-dir", "/tmp/mb-sync", "Scratch directory for downloaded .tar.xz files")
+		batchSize := fs.Int("batch-size", 2500, "Releases per Postgres COPY batch")
+		workers := fs.Int("workers", 0, "Parallel JSON parsing workers (0 = auto)")
+		force := fs.Bool("force", false, "Re-import even if LATEST matches saved watermark")
+		_ = fs.Parse(args)
+
+		if err := db.Migrate(ctx, pool); err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+		mbImp := importer.NewMusicBrainzImporter(pool, *batchSize, logger)
+		if *workers > 0 {
+			mbImp.SetWorkers(*workers)
+		}
+		stats, err := mbImp.SyncLatestDump(ctx, importer.MusicBrainzSyncOptions{
+			BaseURL:    *baseURL,
+			ScratchDir: *scratchDir,
+			Force:      *force,
+		})
+		if err != nil {
+			logger.Error("mb-sync failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("mb-sync complete",
+			"version", stats.DumpVersion,
+			"skipped", stats.Skipped,
+			"artists", stats.Artists,
+			"releases", stats.Releases,
+			"recordings", stats.Recordings,
+			"downloaded_mb", fmt.Sprintf("%.1f", float64(stats.BytesDownloaded)/(1024*1024)),
+			"elapsed", stats.Elapsed.Round(time.Millisecond).String(),
+		)
+
 	default:
 		usage()
 		os.Exit(2)
@@ -268,6 +304,7 @@ func usage() {
 Commands:
   migrate               Apply Postgres schema migrations
   mb                    Import MusicBrainz JSONL dumps (--release, --artist, --recording)
+  mb-sync               Download and online-upsert the latest MusicBrainz JSON dump from data.metabrainz.org
   acoustid              Import AcoustID daily .jsonl.gz dumps from a local dir (--dir)
   acoustid-sync         Two-phase rolling-window sync directly from data.acoustid.org
   sync-fpindex          Push MBID-linked fingerprints from Postgres into acoustid-index

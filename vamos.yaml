@@ -69,3 +69,10 @@ services:
     http:
       port: 8080
       health: /v1/readyz
+    jobs:
+      acoustid-sync:
+        command: ["/usr/local/bin/tacet-importer", "acoustid-sync"]
+        schedule: {every: day, at: "04:00", timezone: UTC}
+      mb-sync:
+        command: ["/usr/local/bin/tacet-importer", "mb-sync"]
+        schedule: {every: week, on: sunday, at: "05:00", timezone: UTC}
