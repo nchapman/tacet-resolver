@@ -7,4 +7,5 @@ bin/
 *.jsonl
 *.jsonl.gz
 .env
+.env.*
 coverage.out

@@ -65,6 +65,7 @@ services:
       TRUST_PROXY: "true"
     secrets:
       DATABASE_URL: database-url
+      API_KEY: api-key
     http:
       port: 8080
       health: /v1/readyz

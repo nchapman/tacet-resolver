@@ -5,4 +5,6 @@
 *.jsonl
 *.jsonl.gz
 .env
+.env.*
+.pi/
 coverage.out
