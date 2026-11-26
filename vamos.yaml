@@ -69,6 +69,7 @@ services:
     http:
       port: 8080
       health: /v1/readyz
+      waf: false
       cache: false
       rate_limit:
         - path: /v1/resolve/album
