@@ -208,7 +208,7 @@ func fetchLatestDumpVersion(ctx context.Context, client *http.Client, baseURL st
 }
 
 func downloadDumpWithRetry(ctx context.Context, client *http.Client, url, destPath string) (int64, error) {
-	const maxAttempts = 5
+	const maxAttempts = 8
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -224,7 +224,7 @@ func downloadDumpWithRetry(ctx context.Context, client *http.Client, url, destPa
 			tr.CloseIdleConnections()
 		}
 		if attempt < maxAttempts {
-			backoff := time.Duration(attempt*attempt) * 2 * time.Second
+			backoff := min(time.Duration(attempt*attempt)*2*time.Second, 30*time.Second)
 			select {
 			case <-ctx.Done():
 				return 0, ctx.Err()
@@ -232,18 +232,28 @@ func downloadDumpWithRetry(ctx context.Context, client *http.Client, url, destPa
 			}
 		}
 	}
+	_ = os.Remove(destPath + ".part")
 	return 0, fmt.Errorf("after %d attempts: %w", maxAttempts, lastErr)
 }
 
 func downloadDumpOnce(ctx context.Context, client *http.Client, url, destPath string) (int64, error) {
-	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	dlCtx, cancel := context.WithTimeout(ctx, 2*time.Hour)
 	defer cancel()
+
+	tmpPath := destPath + ".part"
+	var existingBytes int64
+	if st, err := os.Stat(tmpPath); err == nil && st.Size() > 0 {
+		existingBytes = st.Size()
+	}
 
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("User-Agent", acoustIDUserAgent)
+	if existingBytes > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingBytes))
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -251,32 +261,51 @@ func downloadDumpOnce(ctx context.Context, client *http.Client, url, destPath st
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	var (
+		f        *os.File
+		expected int64
+	)
+	switch {
+	case resp.StatusCode == http.StatusPartialContent && existingBytes > 0:
+		f, err = os.OpenFile(tmpPath, os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return 0, err
+		}
+		if resp.ContentLength > 0 {
+			expected = existingBytes + resp.ContentLength
+		}
+	case resp.StatusCode == http.StatusOK:
+		existingBytes = 0
+		f, err = os.Create(tmpPath)
+		if err != nil {
+			return 0, err
+		}
+		if resp.ContentLength > 0 {
+			expected = resp.ContentLength
+		}
+	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && existingBytes > 0:
+		// Server rejected our Range offset (stale or already complete); reset and retry cleanly.
+		_ = os.Remove(tmpPath)
+		return 0, fmt.Errorf("HTTP 416 range mismatch for %s at offset %d", url, existingBytes)
+	default:
 		return 0, fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, url)
 	}
 
-	tmpPath := destPath + ".part"
-	f, err := os.Create(tmpPath)
-	if err != nil {
-		return 0, err
-	}
 	n, copyErr := io.Copy(f, resp.Body)
 	closeErr := f.Close()
+	totalBytes := existingBytes + n
 	if copyErr != nil {
-		_ = os.Remove(tmpPath)
+		// Keep .part on disk so the next attempt can resume via HTTP Range.
 		return 0, copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(tmpPath)
 		return 0, closeErr
 	}
-	if resp.ContentLength > 0 && n != resp.ContentLength {
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("truncated download: got %d bytes, expected %d", n, resp.ContentLength)
+	if expected > 0 && totalBytes != expected {
+		return 0, fmt.Errorf("truncated download: got %d bytes, expected %d", totalBytes, expected)
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return 0, err
 	}
-	return n, nil
+	return totalBytes, nil
 }

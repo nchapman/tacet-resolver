@@ -1,7 +1,14 @@
 package importer
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -313,5 +320,53 @@ func TestExtractCuratedLinks_StreamingServices(t *testing.T) {
 	}
 	if len(got) != 8 {
 		t.Errorf("expected 8 streaming links (excluding spoofed host), got %d: %v", len(got), got)
+	}
+}
+
+func TestDownloadDumpWithRetry_ResumesViaRange(t *testing.T) {
+	const payload = "0123456789abcdefghij"
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		rng := r.Header.Get("Range")
+		if attempts == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			// Deliberately write only the first 10 bytes to simulate a mid-stream drop.
+			_, _ = w.Write([]byte(payload[:10]))
+			return
+		}
+		if !strings.HasPrefix(rng, "bytes=") {
+			t.Errorf("expected Range header on retry, got %q", rng)
+		}
+		offsetStr := strings.TrimSuffix(strings.TrimPrefix(rng, "bytes="), "-")
+		off, err := strconv.Atoi(offsetStr)
+		if err != nil || off != 10 {
+			t.Fatalf("unexpected range offset %q (%v)", offsetStr, err)
+		}
+		rest := payload[off:]
+		w.Header().Set("Content-Length", strconv.Itoa(len(rest)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(rest))
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "release.tar.xz")
+	n, err := downloadDumpWithRetry(context.Background(), srv.Client(), srv.URL, dest)
+	if err != nil {
+		t.Fatalf("downloadDumpWithRetry failed: %v", err)
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("expected %d bytes, got %d", len(payload), n)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatalf("read dest: %v", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("got %q, want %q", string(got), payload)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (initial + Range resume), got %d", attempts)
 	}
 }
