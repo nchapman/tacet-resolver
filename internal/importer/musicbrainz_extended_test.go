@@ -273,3 +273,45 @@ func TestParseReleaseLine_ExtractsEmbeddedTrackRecordingExtended(t *testing.T) {
 		t.Fatalf("expected embedded track recording_tags, got %+v", pr.recTags)
 	}
 }
+
+func TestExtractCuratedLinks_StreamingServices(t *testing.T) {
+	rels := []mbRelation{
+		{Type: "streaming", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://open.qobuz.com/album/0094638016854"}},
+		{Type: "streaming", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://listen.tidal.com/album/12345"}},
+		{Type: "streaming", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://music.apple.com/us/album/ok-computer/1097861387"}},
+		{Type: "free streaming", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://open.spotify.com/album/6dVIqQ8qmQ5GBnJ9shOYGE"}},
+		{Type: "free streaming", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://www.deezer.com/album/302127"}},
+		{Type: "free streaming", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://music.youtube.com/playlist?list=OLAK5uy_abc"}},
+		{Type: "streaming", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://music.amazon.co.uk/albums/B0012345"}},
+		{Type: "soundcloud", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://soundcloud.com/radiohead"}},
+		{Type: "streaming", TargetType: "url", URL: &struct {
+			Resource string `json:"resource"`
+		}{Resource: "https://evilqobuz.com/album/fake"}},
+	}
+
+	got := extractCuratedLinks(rels, true)
+	for _, wantKey := range []string{"qobuz", "tidal", "apple_music", "spotify", "deezer", "youtube_music", "amazon_music", "soundcloud"} {
+		if got[wantKey] == "" {
+			t.Errorf("missing expected streaming link %q in %v", wantKey, got)
+		}
+	}
+	if len(got) != 8 {
+		t.Errorf("expected 8 streaming links (excluding spoofed host), got %d: %v", len(got), got)
+	}
+}

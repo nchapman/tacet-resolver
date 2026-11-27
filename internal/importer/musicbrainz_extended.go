@@ -370,8 +370,37 @@ func marshalJSONMap[V any](m map[string]V) []byte {
 	return b
 }
 
+// matchStreamingService identifies popular music streaming/store hostnames.
+func matchStreamingService(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	switch {
+	case host == "bandcamp.com" || strings.HasSuffix(host, ".bandcamp.com"):
+		return "bandcamp"
+	case host == "qobuz.com" || strings.HasSuffix(host, ".qobuz.com"):
+		return "qobuz"
+	case host == "tidal.com" || strings.HasSuffix(host, ".tidal.com"):
+		return "tidal"
+	case host == "music.apple.com" || host == "itunes.apple.com":
+		return "apple_music"
+	case host == "spotify.com" || strings.HasSuffix(host, ".spotify.com"):
+		return "spotify"
+	case host == "deezer.com" || strings.HasSuffix(host, ".deezer.com"):
+		return "deezer"
+	case host == "music.youtube.com":
+		return "youtube_music"
+	case host == "soundcloud.com" || strings.HasSuffix(host, ".soundcloud.com"):
+		return "soundcloud"
+	case strings.HasPrefix(host, "music.amazon."):
+		return "amazon_music"
+	default:
+		return ""
+	}
+}
+
 // extractCuratedLinks picks high-value external links from MusicBrainz URL
-// relations. When releaseOnly is true, restricts to discogs + bandcamp.
+// relations. When releaseOnly is true, restricts to discogs + streaming/store
+// links (bandcamp, qobuz, tidal, apple_music, spotify, deezer, youtube_music,
+// soundcloud, amazon_music).
 func extractCuratedLinks(rels []mbRelation, releaseOnly bool) map[string]string {
 	var links map[string]string
 	set := func(k, v string) {
@@ -394,6 +423,8 @@ func extractCuratedLinks(rels []mbRelation, releaseOnly bool) map[string]string 
 			set("discogs", rawURL)
 		case "bandcamp":
 			set("bandcamp", rawURL)
+		case "soundcloud":
+			set("soundcloud", rawURL)
 		case "wikidata":
 			if !releaseOnly {
 				set("wikidata", rawURL)
@@ -410,11 +441,10 @@ func extractCuratedLinks(rels []mbRelation, releaseOnly bool) map[string]string 
 			if !releaseOnly {
 				set("official", rawURL)
 			}
-		case "purchase for download", "free streaming", "streaming":
+		case "purchase for download", "free streaming", "streaming", "download for free":
 			if u, err := url.Parse(rawURL); err == nil {
-				host := strings.ToLower(u.Hostname())
-				if host == "bandcamp.com" || strings.HasSuffix(host, ".bandcamp.com") {
-					set("bandcamp", rawURL)
+				if svc := matchStreamingService(u.Hostname()); svc != "" {
+					set(svc, rawURL)
 				}
 			}
 		}
