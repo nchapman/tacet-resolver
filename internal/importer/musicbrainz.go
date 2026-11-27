@@ -178,15 +178,18 @@ type artistRow struct {
 }
 
 type parsedRelease struct {
-	rel     releaseRow
-	detail  releaseDetailRow
-	labels  []releaseLabelRow
-	artists []entityArtistRow
-	credits []creditRow
-	places  []entityPlaceRow
-	recs    []recordingRow
-	tracks  []trackRow
-	isrcs   []isrcRow
+	rel      releaseRow
+	detail   releaseDetailRow
+	labels   []releaseLabelRow
+	artists  []entityArtistRow
+	credits  []creditRow
+	places   []entityPlaceRow
+	recWorks []recordingWorkRow
+	recRels  []recordingRelationRow
+	recTags  []recordingTagRow
+	recs     []recordingRow
+	tracks   []trackRow
+	isrcs    []isrcRow
 }
 
 // MusicBrainzImporter streams MusicBrainz JSONL dumps into our compact Postgres
@@ -376,9 +379,12 @@ func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader)
 		releases := make(map[string]releaseRow, imp.batchSize)
 		releaseDetails := make(map[string]releaseDetailRow, imp.batchSize)
 		releaseLabels := make(map[releaseLabelKey]releaseLabelRow, imp.batchSize*2)
-		entityArtists := make(map[entityArtistKey]entityArtistRow, imp.batchSize)
-		credits := make(map[creditKey]creditRow, imp.batchSize*2)
+		entityArtists := make(map[entityArtistKey]entityArtistRow, imp.batchSize*2)
+		credits := make(map[creditKey]creditRow, imp.batchSize*4)
 		places := make(map[entityPlaceKey]entityPlaceRow, imp.batchSize)
+		recWorks := make(map[recordingWorkKey]recordingWorkRow, imp.batchSize*4)
+		recRels := make(map[recordingRelKey]recordingRelationRow, imp.batchSize)
+		recTags := make(map[string]recordingTagRow, imp.batchSize)
 		recordings := make(map[string]recordingRow, imp.batchSize*8)
 		tracks := make(map[trackKey]trackRow, imp.batchSize*10)
 		isrcs := make(map[isrcRow]struct{}, imp.batchSize*8)
@@ -389,6 +395,7 @@ func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader)
 			}
 			if err := imp.flushReleaseBatch(
 				ctx, releases, releaseDetails, releaseLabels, entityArtists, credits, places,
+				recWorks, recRels, recTags,
 				recordings, tracks, isrcs,
 			); err != nil {
 				return err
@@ -399,6 +406,9 @@ func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader)
 			clear(entityArtists)
 			clear(credits)
 			clear(places)
+			clear(recWorks)
+			clear(recRels)
+			clear(recTags)
 			clear(recordings)
 			clear(tracks)
 			clear(isrcs)
@@ -420,6 +430,15 @@ func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader)
 				}
 				for _, p := range pr.places {
 					places[entityPlaceKey{p.entityType, p.entityMBID, p.placeMBID, p.relationType}] = p
+				}
+				for _, rw := range pr.recWorks {
+					recWorks[recordingWorkKey{rw.recordingMBID, rw.workMBID}] = rw
+				}
+				for _, rr := range pr.recRels {
+					recRels[recordingRelKey{rr.srcRecordingMBID, rr.dstRecordingMBID, rr.relationType}] = rr
+				}
+				for _, rt := range pr.recTags {
+					recTags[rt.recordingMBID] = rt
 				}
 				for _, rec := range pr.recs {
 					if existing, ok := recordings[rec.mbid]; !ok || preferRecording(rec, existing) {
@@ -902,6 +921,12 @@ func parseReleaseLine(line []byte) (*parsedRelease, error) {
 	var tracks []trackRow
 	var recs []recordingRow
 	var isrcList []isrcRow
+	var recEA []entityArtistRow
+	var recCreds []creditRow
+	var recWorks []recordingWorkRow
+	var recRels []recordingRelationRow
+	var recPlace []entityPlaceRow
+	var recTags []recordingTagRow
 
 	for mIdx, med := range doc.Media {
 		discNum := med.Position
@@ -984,6 +1009,20 @@ func parseReleaseLine(line []byte) (*parsedRelease, error) {
 			for _, isrc := range recISRCs {
 				isrcList = append(isrcList, isrcRow{isrc: isrc, recordingMBID: tr.Recording.ID})
 			}
+
+			// Extract extended recording metadata (credits, works, sample/remix
+			// lineage, studios, multi-artist credits, sparse tags) embedded in
+			// release.tar.xz tracks — MusicBrainz's recording.tar.xz only holds
+			// ~159k standalone recordings not attached to releases.
+			tEA, tCreds, tWorks, tRels, tPlaces, tTag := extractRecordingExtended(*tr.Recording)
+			recEA = append(recEA, tEA...)
+			recCreds = append(recCreds, tCreds...)
+			recWorks = append(recWorks, tWorks...)
+			recRels = append(recRels, tRels...)
+			recPlace = append(recPlace, tPlaces...)
+			if tTag != nil {
+				recTags = append(recTags, *tTag)
+			}
 		}
 	}
 
@@ -1006,16 +1045,22 @@ func parseReleaseLine(line []byte) (*parsedRelease, error) {
 		genres:           nonNilSlice(relGenres),
 	}
 	detail, labels, ea, creds, places := extractReleaseExtended(doc, rgMBID)
+	ea = append(ea, recEA...)
+	creds = append(creds, recCreds...)
+	places = append(places, recPlace...)
 	return &parsedRelease{
-		rel:     *rel,
-		detail:  detail,
-		labels:  labels,
-		artists: ea,
-		credits: creds,
-		places:  places,
-		recs:    recs,
-		tracks:  tracks,
-		isrcs:   isrcList,
+		rel:      *rel,
+		detail:   detail,
+		labels:   labels,
+		artists:  ea,
+		credits:  creds,
+		places:   places,
+		recWorks: recWorks,
+		recRels:  recRels,
+		recTags:  recTags,
+		recs:     recs,
+		tracks:   tracks,
+		isrcs:    isrcList,
 	}, nil
 }
 
@@ -1027,6 +1072,9 @@ func (imp *MusicBrainzImporter) flushReleaseBatch(
 	entityArtists map[entityArtistKey]entityArtistRow,
 	credits map[creditKey]creditRow,
 	places map[entityPlaceKey]entityPlaceRow,
+	recWorks map[recordingWorkKey]recordingWorkRow,
+	recRels map[recordingRelKey]recordingRelationRow,
+	recTags map[string]recordingTagRow,
 	recordings map[string]recordingRow,
 	tracks map[trackKey]trackRow,
 	isrcs map[isrcRow]struct{},
@@ -1191,6 +1239,15 @@ func (imp *MusicBrainzImporter) flushReleaseBatch(
 		return err
 	}
 	if err := upsertEntityPlacesTx(ctx, tx, places); err != nil {
+		return err
+	}
+	if err := upsertRecordingWorksTx(ctx, tx, recWorks); err != nil {
+		return err
+	}
+	if err := upsertRecordingRelationsTx(ctx, tx, recRels); err != nil {
+		return err
+	}
+	if err := upsertRecordingTagsTx(ctx, tx, recTags); err != nil {
 		return err
 	}
 

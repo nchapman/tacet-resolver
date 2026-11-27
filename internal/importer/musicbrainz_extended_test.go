@@ -218,3 +218,58 @@ func TestExtractRecordingExtended_WorksSamplesPlacesAndCredits(t *testing.T) {
 		t.Fatalf("expected sparse recording_tags row")
 	}
 }
+
+func TestParseReleaseLine_ExtractsEmbeddedTrackRecordingExtended(t *testing.T) {
+	raw := `{
+		"id": "22222222-2222-4222-8222-222222222222",
+		"title": "OK Computer",
+		"media": [{
+			"position": 1,
+			"format": "CD",
+			"tracks": [{
+				"position": 2,
+				"title": "Paranoid Android",
+				"recording": {
+					"id": "33333333-3333-4333-8333-333333333333",
+					"title": "Paranoid Android",
+					"tags": [{"name": "progressive", "count": 4}],
+					"relations": [
+						{
+							"type": "producer",
+							"target-type": "artist",
+							"artist": {"id": "55555555-5555-4555-8555-555555555555", "name": "Nigel Godrich"}
+						},
+						{
+							"type": "performance",
+							"target-type": "work",
+							"attributes": ["live"],
+							"work": {"id": "66666666-6666-4666-8666-666666666666"}
+						},
+						{
+							"type": "samples material",
+							"target-type": "recording",
+							"direction": "forward",
+							"recording": {"id": "77777777-7777-4777-8777-777777777777"}
+						}
+					]
+				}
+			}]
+		}]
+	}`
+	pr, err := parseReleaseLine([]byte(raw))
+	if err != nil || pr == nil {
+		t.Fatalf("parseReleaseLine failed: pr=%+v err=%v", pr, err)
+	}
+	if len(pr.credits) != 1 || pr.credits[0].entityType != "recording" || pr.credits[0].artistName != "Nigel Godrich" {
+		t.Fatalf("expected embedded track recording credit, got %+v", pr.credits)
+	}
+	if len(pr.recWorks) != 1 || !pr.recWorks[0].isLive || pr.recWorks[0].workMBID != "66666666-6666-4666-8666-666666666666" {
+		t.Fatalf("expected embedded track recording_works, got %+v", pr.recWorks)
+	}
+	if len(pr.recRels) != 1 || pr.recRels[0].dstRecordingMBID != "77777777-7777-4777-8777-777777777777" {
+		t.Fatalf("expected embedded track recording_relations, got %+v", pr.recRels)
+	}
+	if len(pr.recTags) != 1 || pr.recTags[0].recordingMBID != "33333333-3333-4333-8333-333333333333" {
+		t.Fatalf("expected embedded track recording_tags, got %+v", pr.recTags)
+	}
+}
