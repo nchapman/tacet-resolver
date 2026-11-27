@@ -47,6 +47,7 @@ type Config struct {
 	RateLimitBurst int
 	TrustProxy     bool
 	APIKey         string
+	Catalog        resolver.CatalogStore
 	ReadinessCheck func(ctx context.Context) error
 	Logger         *slog.Logger
 }
@@ -66,6 +67,7 @@ type clientLimiter struct {
 type Server struct {
 	router         chi.Router
 	resolver       Resolver
+	catalog        resolver.CatalogStore
 	version        string
 	logger         *slog.Logger
 	readinessCheck func(ctx context.Context) error
@@ -93,8 +95,16 @@ func NewServer(res Resolver, cfg Config) *Server {
 		burst = max(1, int(cfg.RateLimitRPS))
 	}
 
+	cat := cfg.Catalog
+	if cat == nil {
+		if cs, ok := res.(resolver.CatalogStore); ok {
+			cat = cs
+		}
+	}
+
 	s := &Server{
 		resolver:       res,
+		catalog:        cat,
 		version:        version,
 		logger:         logger,
 		readinessCheck: cfg.ReadinessCheck,
@@ -133,6 +143,14 @@ func NewServer(res Resolver, cfg Config) *Server {
 			}
 			r.Post("/resolve/album", s.handleResolveAlbum)
 			r.Post("/resolve/tracks", s.handleResolveTracks)
+
+			r.Get("/artists/{mbid}", s.handleGetArtist)
+			r.Get("/artists/{mbid}/credits", s.handleGetArtistCredits)
+			r.Get("/release-groups/{mbid}", s.handleGetReleaseGroup)
+			r.Get("/releases/{mbid}", s.handleGetRelease)
+			r.Get("/recordings/{mbid}", s.handleGetRecording)
+			r.Get("/labels/{mbid}/release-groups", s.handleGetLabelReleaseGroups)
+			r.Get("/works/{mbid}/recordings", s.handleGetWorkRecordings)
 		})
 	})
 

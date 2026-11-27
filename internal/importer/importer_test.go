@@ -45,13 +45,14 @@ func TestParseReleaseLine(t *testing.T) {
 		]
 	}`
 
-	rel, recs, tracks, isrcs, err := parseReleaseLine([]byte(sample))
+	pr, err := parseReleaseLine([]byte(sample))
 	if err != nil {
 		t.Fatalf("parseReleaseLine error: %v", err)
 	}
-	if rel == nil {
+	if pr == nil {
 		t.Fatalf("expected non-nil release")
 	}
+	rel, recs, tracks, isrcs := &pr.rel, pr.recs, pr.tracks, pr.isrcs
 	if rel.title != "OK Computer" || rel.normTitle != "ok computer" {
 		t.Fatalf("unexpected title: %q / %q", rel.title, rel.normTitle)
 	}
@@ -102,18 +103,19 @@ func TestParseReleaseLinePregapAndInvalidUUID(t *testing.T) {
 			]
 		}]
 	}`
-	rel, _, tracks, _, err := parseReleaseLine([]byte(pregap))
-	if err != nil || rel == nil {
+	pr, err := parseReleaseLine([]byte(pregap))
+	if err != nil || pr == nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	tracks := pr.tracks
 	if len(tracks) != 2 || tracks[0].trackNum != 0 || tracks[1].trackNum != 1 {
 		t.Fatalf("expected distinct track numbers [0, 1], got %+v", tracks)
 	}
 
 	// Malformed release UUID should be cleanly skipped (nil release, no error).
 	const badUUID = `{"id": "not-a-uuid", "title": "Broken"}`
-	rel, _, _, _, err = parseReleaseLine([]byte(badUUID))
-	if err != nil || rel != nil {
-		t.Fatalf("expected nil release for invalid UUID, got rel=%+v err=%v", rel, err)
+	pr, err = parseReleaseLine([]byte(badUUID))
+	if err != nil || pr != nil {
+		t.Fatalf("expected nil release for invalid UUID, got pr=%+v err=%v", pr, err)
 	}
 }

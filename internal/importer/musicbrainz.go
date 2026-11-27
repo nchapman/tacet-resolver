@@ -42,10 +42,19 @@ type mbAlias struct {
 }
 
 type mbArtistDoc struct {
-	ID      string    `json:"id"`
-	Name    string    `json:"name"`
-	Aliases []mbAlias `json:"aliases"`
-	Genres  []mbGenre `json:"genres"`
+	ID             string       `json:"id"`
+	Name           string       `json:"name"`
+	Type           string       `json:"type"`
+	Gender         string       `json:"gender"`
+	Country        string       `json:"country"`
+	Area           *mbArea      `json:"area"`
+	BeginArea      *mbArea      `json:"begin-area"`
+	LifeSpan       *mbLifeSpan  `json:"life-span"`
+	Disambiguation string       `json:"disambiguation"`
+	Aliases        []mbAlias    `json:"aliases"`
+	Genres         []mbGenre    `json:"genres"`
+	Tags           []mbGenre    `json:"tags"`
+	Relations      []mbRelation `json:"relations"`
 }
 
 type mbReleaseGroup struct {
@@ -63,6 +72,8 @@ type mbRecordingDoc struct {
 	ArtistCredit []mbArtistCredit `json:"artist-credit"`
 	ISRCs        []string         `json:"isrcs"`
 	Genres       []mbGenre        `json:"genres"`
+	Tags         []mbGenre        `json:"tags"`
+	Relations    []mbRelation     `json:"relations"`
 }
 
 type mbTrack struct {
@@ -75,19 +86,24 @@ type mbTrack struct {
 
 type mbMedium struct {
 	Position int       `json:"position"`
+	Format   string    `json:"format"`
 	Tracks   []mbTrack `json:"tracks"`
 }
 
 type mbReleaseDoc struct {
-	ID           string           `json:"id"`
-	Title        string           `json:"title"`
-	Date         string           `json:"date"`
-	Barcode      string           `json:"barcode"`
-	Status       string           `json:"status"`
-	ArtistCredit []mbArtistCredit `json:"artist-credit"`
-	ReleaseGroup *mbReleaseGroup  `json:"release-group"`
-	Genres       []mbGenre        `json:"genres"`
-	Media        []mbMedium       `json:"media"`
+	ID             string           `json:"id"`
+	Title          string           `json:"title"`
+	Date           string           `json:"date"`
+	Country        string           `json:"country"`
+	Barcode        string           `json:"barcode"`
+	Status         string           `json:"status"`
+	Disambiguation string           `json:"disambiguation"`
+	ArtistCredit   []mbArtistCredit `json:"artist-credit"`
+	ReleaseGroup   *mbReleaseGroup  `json:"release-group"`
+	LabelInfo      []mbLabelInfo    `json:"label-info"`
+	Genres         []mbGenre        `json:"genres"`
+	Media          []mbMedium       `json:"media"`
+	Relations      []mbRelation     `json:"relations"`
 }
 
 // --- Projected rows for bulk COPY ---
@@ -162,10 +178,15 @@ type artistRow struct {
 }
 
 type parsedRelease struct {
-	rel    releaseRow
-	recs   []recordingRow
-	tracks []trackRow
-	isrcs  []isrcRow
+	rel     releaseRow
+	detail  releaseDetailRow
+	labels  []releaseLabelRow
+	artists []entityArtistRow
+	credits []creditRow
+	places  []entityPlaceRow
+	recs    []recordingRow
+	tracks  []trackRow
+	isrcs   []isrcRow
 }
 
 // MusicBrainzImporter streams MusicBrainz JSONL dumps into our compact Postgres
@@ -321,16 +342,11 @@ func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader)
 			for chunk := range rawCh {
 				out := make([]parsedRelease, 0, len(chunk))
 				for _, line := range chunk {
-					rel, recs, trs, isrcList, err := parseReleaseLine(line)
-					if err != nil || rel == nil {
+					pr, err := parseReleaseLine(line)
+					if err != nil || pr == nil {
 						continue
 					}
-					out = append(out, parsedRelease{
-						rel:    *rel,
-						recs:   recs,
-						tracks: trs,
-						isrcs:  isrcList,
-					})
+					out = append(out, *pr)
 				}
 				if len(out) > 0 {
 					select {
@@ -358,6 +374,11 @@ func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader)
 	go func() {
 		defer writeWG.Done()
 		releases := make(map[string]releaseRow, imp.batchSize)
+		releaseDetails := make(map[string]releaseDetailRow, imp.batchSize)
+		releaseLabels := make(map[releaseLabelKey]releaseLabelRow, imp.batchSize*2)
+		entityArtists := make(map[entityArtistKey]entityArtistRow, imp.batchSize)
+		credits := make(map[creditKey]creditRow, imp.batchSize*2)
+		places := make(map[entityPlaceKey]entityPlaceRow, imp.batchSize)
 		recordings := make(map[string]recordingRow, imp.batchSize*8)
 		tracks := make(map[trackKey]trackRow, imp.batchSize*10)
 		isrcs := make(map[isrcRow]struct{}, imp.batchSize*8)
@@ -366,10 +387,18 @@ func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader)
 			if len(releases) == 0 {
 				return nil
 			}
-			if err := imp.flushReleaseBatch(ctx, releases, recordings, tracks, isrcs); err != nil {
+			if err := imp.flushReleaseBatch(
+				ctx, releases, releaseDetails, releaseLabels, entityArtists, credits, places,
+				recordings, tracks, isrcs,
+			); err != nil {
 				return err
 			}
 			clear(releases)
+			clear(releaseDetails)
+			clear(releaseLabels)
+			clear(entityArtists)
+			clear(credits)
+			clear(places)
 			clear(recordings)
 			clear(tracks)
 			clear(isrcs)
@@ -379,6 +408,19 @@ func (imp *MusicBrainzImporter) ImportReleases(ctx context.Context, r io.Reader)
 		for batch := range parsedCh {
 			for _, pr := range batch {
 				releases[pr.rel.mbid] = pr.rel
+				releaseDetails[pr.detail.releaseMBID] = pr.detail
+				for _, l := range pr.labels {
+					releaseLabels[releaseLabelKey{l.releaseMBID, l.labelMBID, l.catalogNumber}] = l
+				}
+				for _, a := range pr.artists {
+					entityArtists[entityArtistKey{a.entityType, a.entityMBID, a.position}] = a
+				}
+				for _, c := range pr.credits {
+					addCredit(credits, c)
+				}
+				for _, p := range pr.places {
+					places[entityPlaceKey{p.entityType, p.entityMBID, p.placeMBID, p.relationType}] = p
+				}
 				for _, rec := range pr.recs {
 					if existing, ok := recordings[rec.mbid]; !ok || preferRecording(rec, existing) {
 						recordings[rec.mbid] = rec
@@ -470,8 +512,14 @@ func (imp *MusicBrainzImporter) ImportArtists(ctx context.Context, r io.Reader) 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	type parsedArtist struct {
+		row    artistRow
+		detail artistDetailRow
+		rels   []artistRelationRow
+	}
+
 	rawCh := make(chan [][]byte, imp.workers*2)
-	parsedCh := make(chan []artistRow, imp.workers*2)
+	parsedCh := make(chan []parsedArtist, imp.workers*2)
 
 	var parseWG sync.WaitGroup
 	for i := 0; i < imp.workers; i++ {
@@ -479,7 +527,7 @@ func (imp *MusicBrainzImporter) ImportArtists(ctx context.Context, r io.Reader) 
 		go func() {
 			defer parseWG.Done()
 			for chunk := range rawCh {
-				out := make([]artistRow, 0, len(chunk))
+				out := make([]parsedArtist, 0, len(chunk))
 				for _, line := range chunk {
 					var doc mbArtistDoc
 					if err := json.Unmarshal(line, &doc); err != nil {
@@ -496,12 +544,17 @@ func (imp *MusicBrainzImporter) ImportArtists(ctx context.Context, r io.Reader) 
 							aliases = append(aliases, a.Name)
 						}
 					}
-					out = append(out, artistRow{
-						mbid:     doc.ID,
-						name:     doc.Name,
-						normName: normalize.Text(doc.Name),
-						aliases:  aliases,
-						genres:   extractTopGenres(doc.Genres, 8),
+					detail, rels := extractArtistExtended(doc)
+					out = append(out, parsedArtist{
+						row: artistRow{
+							mbid:     doc.ID,
+							name:     doc.Name,
+							normName: normalize.Text(doc.Name),
+							aliases:  aliases,
+							genres:   extractTopGenres(doc.Genres, 8),
+						},
+						detail: detail,
+						rels:   rels,
 					})
 				}
 				if len(out) > 0 {
@@ -530,19 +583,27 @@ func (imp *MusicBrainzImporter) ImportArtists(ctx context.Context, r io.Reader) 
 	go func() {
 		defer writeWG.Done()
 		batch := make(map[string]artistRow, flushLimit)
+		details := make(map[string]artistDetailRow, flushLimit)
+		rels := make(map[artistRelKey]artistRelationRow, flushLimit)
 		flush := func() error {
 			if len(batch) == 0 {
 				return nil
 			}
-			if err := imp.flushArtistBatch(ctx, batch); err != nil {
+			if err := imp.flushArtistBatch(ctx, batch, details, rels); err != nil {
 				return err
 			}
 			clear(batch)
+			clear(details)
+			clear(rels)
 			return nil
 		}
 		for rows := range parsedCh {
 			for _, a := range rows {
-				batch[a.mbid] = a
+				batch[a.row.mbid] = a.row
+				details[a.detail.artistMBID] = a.detail
+				for _, r := range a.rels {
+					rels[artistRelKey{r.srcArtistMBID, r.dstArtistMBID, r.relationType}] = r
+				}
 				total++
 			}
 			if len(batch) >= flushLimit {
@@ -617,78 +678,197 @@ func (imp *MusicBrainzImporter) ImportStandaloneRecordingsFile(ctx context.Conte
 	return imp.ImportStandaloneRecordings(ctx, rc)
 }
 
-// ImportStandaloneRecordings parses standalone recording JSONL lines and upserts them.
+// ImportStandaloneRecordings parses recording JSONL lines in parallel and
+// upserts recordings, ISRCs, and extended recording credits/works/relations/places/tags.
 func (imp *MusicBrainzImporter) ImportStandaloneRecordings(ctx context.Context, r io.Reader) (int64, error) {
-	recordings := make(map[string]recordingRow, imp.batchSize*2)
-	isrcs := make(map[isrcRow]struct{}, imp.batchSize*2)
-	var total int64
+	start := time.Now()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	flush := func() error {
-		if len(recordings) == 0 {
-			return nil
-		}
-		if err := imp.flushReleaseBatch(ctx, nil, recordings, nil, isrcs); err != nil {
-			return err
-		}
-		clear(recordings)
-		clear(isrcs)
-		return nil
+	type parsedRec struct {
+		rec     recordingRow
+		isrcs   []isrcRow
+		artists []entityArtistRow
+		credits []creditRow
+		works   []recordingWorkRow
+		recRels []recordingRelationRow
+		places  []entityPlaceRow
+		tags    *recordingTagRow
 	}
 
-	err := ScanJSONL(r, func(line []byte) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var doc mbRecordingDoc
-		if err := json.Unmarshal(line, &doc); err != nil {
+	rawCh := make(chan [][]byte, imp.workers*2)
+	parsedCh := make(chan []parsedRec, imp.workers*2)
+
+	var parseWG sync.WaitGroup
+	for i := 0; i < imp.workers; i++ {
+		parseWG.Add(1)
+		go func() {
+			defer parseWG.Done()
+			for chunk := range rawCh {
+				out := make([]parsedRec, 0, len(chunk))
+				for _, line := range chunk {
+					var doc mbRecordingDoc
+					if err := json.Unmarshal(line, &doc); err != nil {
+						continue
+					}
+					if !isValidUUID(doc.ID) || doc.Title == "" {
+						continue
+					}
+					artistName, artistMBID, artistGenres := formatArtistCredit(doc.ArtistCredit)
+					cleanISRCs := normalizeISRCs(doc.ISRCs)
+					genres := extractTopGenres(doc.Genres, 5)
+					if len(genres) == 0 {
+						genres = artistGenres
+					}
+					isrcList := make([]isrcRow, 0, len(cleanISRCs))
+					for _, isrc := range cleanISRCs {
+						isrcList = append(isrcList, isrcRow{isrc: isrc, recordingMBID: doc.ID})
+					}
+					ea, creds, works, recRels, places, recTag := extractRecordingExtended(doc)
+					out = append(out, parsedRec{
+						rec: recordingRow{
+							mbid:       doc.ID,
+							artistMBID: artistMBID,
+							title:      doc.Title,
+							normTitle:  normalize.Text(doc.Title),
+							artistName: artistName,
+							normArtist: normalize.Text(artistName),
+							durationMs: doc.Length,
+							isrcs:      cleanISRCs,
+							genres:     genres,
+						},
+						isrcs:   isrcList,
+						artists: ea,
+						credits: creds,
+						works:   works,
+						recRels: recRels,
+						places:  places,
+						tags:    recTag,
+					})
+				}
+				if len(out) > 0 {
+					select {
+					case parsedCh <- out:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	go func() {
+		parseWG.Wait()
+		close(parsedCh)
+	}()
+
+	var (
+		total    int64
+		writeErr error
+		writeWG  sync.WaitGroup
+	)
+	flushLimit := imp.batchSize * 2
+	writeWG.Add(1)
+	go func() {
+		defer writeWG.Done()
+		recordings := make(map[string]recordingRow, flushLimit)
+		isrcs := make(map[isrcRow]struct{}, flushLimit)
+		entityArtists := make(map[entityArtistKey]entityArtistRow, flushLimit)
+		credits := make(map[creditKey]creditRow, flushLimit)
+		works := make(map[recordingWorkKey]recordingWorkRow, flushLimit)
+		recRels := make(map[recordingRelKey]recordingRelationRow, flushLimit/4)
+		places := make(map[entityPlaceKey]entityPlaceRow, flushLimit/4)
+		recTags := make(map[string]recordingTagRow, flushLimit/4)
+
+		flush := func() error {
+			if len(recordings) == 0 {
+				return nil
+			}
+			if err := imp.flushStandaloneRecordingBatch(
+				ctx, recordings, isrcs, entityArtists, credits, works, recRels, places, recTags,
+			); err != nil {
+				return err
+			}
+			clear(recordings)
+			clear(isrcs)
+			clear(entityArtists)
+			clear(credits)
+			clear(works)
+			clear(recRels)
+			clear(places)
+			clear(recTags)
 			return nil
 		}
-		if !isValidUUID(doc.ID) || doc.Title == "" {
-			return nil
+
+		for batch := range parsedCh {
+			for _, pr := range batch {
+				recordings[pr.rec.mbid] = pr.rec
+				for _, ir := range pr.isrcs {
+					isrcs[ir] = struct{}{}
+				}
+				for _, a := range pr.artists {
+					entityArtists[entityArtistKey{a.entityType, a.entityMBID, a.position}] = a
+				}
+				for _, c := range pr.credits {
+					addCredit(credits, c)
+				}
+				for _, w := range pr.works {
+					works[recordingWorkKey{w.recordingMBID, w.workMBID}] = w
+				}
+				for _, rr := range pr.recRels {
+					recRels[recordingRelKey{rr.srcRecordingMBID, rr.dstRecordingMBID, rr.relationType}] = rr
+				}
+				for _, p := range pr.places {
+					places[entityPlaceKey{p.entityType, p.entityMBID, p.placeMBID, p.relationType}] = p
+				}
+				if pr.tags != nil {
+					recTags[pr.tags.recordingMBID] = *pr.tags
+				}
+				total++
+			}
+			if len(recordings) >= flushLimit {
+				if err := flush(); err != nil {
+					writeErr = err
+					cancel()
+					return
+				}
+				if total%500000 < int64(flushLimit) {
+					rate := float64(total) / mathMax(time.Since(start).Seconds(), 0.001)
+					imp.logger.Info("imported standalone recordings", "count", total, "recordings_per_sec", int(rate))
+				}
+			}
 		}
-		artistName, artistMBID, artistGenres := formatArtistCredit(doc.ArtistCredit)
-		cleanISRCs := normalizeISRCs(doc.ISRCs)
-		genres := extractTopGenres(doc.Genres, 5)
-		if len(genres) == 0 {
-			genres = artistGenres
+		if writeErr == nil {
+			if err := flush(); err != nil {
+				writeErr = err
+			}
 		}
-		recordings[doc.ID] = recordingRow{
-			mbid:       doc.ID,
-			artistMBID: artistMBID,
-			title:      doc.Title,
-			normTitle:  normalize.Text(doc.Title),
-			artistName: artistName,
-			normArtist: normalize.Text(artistName),
-			durationMs: doc.Length,
-			isrcs:      cleanISRCs,
-			genres:     genres,
-		}
-		for _, isrc := range cleanISRCs {
-			isrcs[isrcRow{isrc: isrc, recordingMBID: doc.ID}] = struct{}{}
-		}
-		total++
-		if len(recordings) >= imp.batchSize*2 {
-			return flush()
-		}
-		return nil
-	})
-	if err != nil {
-		return total, err
+	}()
+
+	scanErr := scanChunks(ctx, r, 512, rawCh)
+	close(rawCh)
+	writeWG.Wait()
+
+	if writeErr != nil {
+		return total, writeErr
 	}
-	if err := flush(); err != nil {
-		return total, err
+	if scanErr != nil {
+		return total, scanErr
 	}
-	imp.logger.Info("completed standalone recording import", "total_recordings", total)
+	imp.logger.Info("completed standalone recording import",
+		"total_recordings", total,
+		"elapsed", time.Since(start).Round(time.Second),
+	)
 	return total, nil
 }
 
-func parseReleaseLine(line []byte) (*releaseRow, []recordingRow, []trackRow, []isrcRow, error) {
+func parseReleaseLine(line []byte) (*parsedRelease, error) {
 	var doc mbReleaseDoc
 	if err := json.Unmarshal(line, &doc); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, err
 	}
 	if !isValidUUID(doc.ID) || doc.Title == "" {
-		return nil, nil, nil, nil, nil
+		return nil, nil
 	}
 
 	artistName, artistMBID, relArtistGenres := formatArtistCredit(doc.ArtistCredit)
@@ -825,12 +1005,28 @@ func parseReleaseLine(line []byte) (*releaseRow, []recordingRow, []trackRow, []i
 		trackCount:       len(tracks),
 		genres:           nonNilSlice(relGenres),
 	}
-	return rel, recs, tracks, isrcList, nil
+	detail, labels, ea, creds, places := extractReleaseExtended(doc, rgMBID)
+	return &parsedRelease{
+		rel:     *rel,
+		detail:  detail,
+		labels:  labels,
+		artists: ea,
+		credits: creds,
+		places:  places,
+		recs:    recs,
+		tracks:  tracks,
+		isrcs:   isrcList,
+	}, nil
 }
 
 func (imp *MusicBrainzImporter) flushReleaseBatch(
 	ctx context.Context,
 	releases map[string]releaseRow,
+	releaseDetails map[string]releaseDetailRow,
+	releaseLabels map[releaseLabelKey]releaseLabelRow,
+	entityArtists map[entityArtistKey]entityArtistRow,
+	credits map[creditKey]creditRow,
+	places map[entityPlaceKey]entityPlaceRow,
 	recordings map[string]recordingRow,
 	tracks map[trackKey]trackRow,
 	isrcs map[isrcRow]struct{},
@@ -982,10 +1178,137 @@ func (imp *MusicBrainzImporter) flushReleaseBatch(
 		}
 	}
 
+	if err := upsertReleaseDetailsTx(ctx, tx, releaseDetails); err != nil {
+		return err
+	}
+	if err := upsertReleaseLabelsTx(ctx, tx, releaseLabels); err != nil {
+		return err
+	}
+	if err := upsertEntityArtistsTx(ctx, tx, entityArtists); err != nil {
+		return err
+	}
+	if err := upsertCreditsTx(ctx, tx, credits); err != nil {
+		return err
+	}
+	if err := upsertEntityPlacesTx(ctx, tx, places); err != nil {
+		return err
+	}
+
 	return tx.Commit(ctx)
 }
 
-func (imp *MusicBrainzImporter) flushArtistBatch(ctx context.Context, artists map[string]artistRow) error {
+func (imp *MusicBrainzImporter) flushStandaloneRecordingBatch(
+	ctx context.Context,
+	recordings map[string]recordingRow,
+	isrcs map[isrcRow]struct{},
+	entityArtists map[entityArtistKey]entityArtistRow,
+	credits map[creditKey]creditRow,
+	works map[recordingWorkKey]recordingWorkRow,
+	recRels map[recordingRelKey]recordingRelationRow,
+	places map[entityPlaceKey]entityPlaceRow,
+	recTags map[string]recordingTagRow,
+) error {
+	tx, err := imp.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = off`); err != nil {
+		return err
+	}
+
+	if len(recordings) > 0 {
+		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_recordings (LIKE recordings INCLUDING DEFAULTS) ON COMMIT DROP`); err != nil {
+			return err
+		}
+		rows := make([][]any, 0, len(recordings))
+		for _, r := range recordings {
+			rows = append(rows, []any{
+				r.mbid, r.artistMBID, r.title, r.normTitle, r.artistName, r.normArtist,
+				r.durationMs, r.primaryReleaseMBID, r.primaryReleaseGroupMBID,
+				r.primaryReleaseTitle, r.primaryReleaseNormTitle, r.primaryReleaseYear,
+				r.primaryType, nonNilSlice(r.isrcs), nonNilSlice(r.genres),
+			})
+		}
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_recordings"}, []string{
+			"mbid", "artist_mbid", "title", "norm_title", "artist_name", "norm_artist",
+			"duration_ms", "primary_release_mbid", "primary_release_group_mbid",
+			"primary_release_title", "primary_release_norm_title", "primary_release_year",
+			"primary_type", "isrcs", "genres",
+		}, pgx.CopyFromRows(rows)); err != nil {
+			return fmt.Errorf("copy tmp_recordings: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO recordings SELECT * FROM tmp_recordings
+			ON CONFLICT (mbid) DO UPDATE SET
+				artist_mbid = COALESCE(EXCLUDED.artist_mbid, recordings.artist_mbid),
+				title       = EXCLUDED.title,
+				norm_title  = EXCLUDED.norm_title,
+				artist_name = EXCLUDED.artist_name,
+				norm_artist = EXCLUDED.norm_artist,
+				duration_ms = COALESCE(EXCLUDED.duration_ms, recordings.duration_ms),
+				isrcs       = CASE WHEN array_length(EXCLUDED.isrcs, 1) > 0 THEN EXCLUDED.isrcs ELSE recordings.isrcs END,
+				genres      = CASE WHEN array_length(EXCLUDED.genres, 1) > 0 THEN EXCLUDED.genres ELSE recordings.genres END
+			WHERE (recordings.artist_mbid, recordings.title, recordings.norm_title, recordings.artist_name,
+			       recordings.norm_artist, recordings.duration_ms, recordings.isrcs, recordings.genres)
+			IS DISTINCT FROM
+			      (COALESCE(EXCLUDED.artist_mbid, recordings.artist_mbid), EXCLUDED.title, EXCLUDED.norm_title,
+			       EXCLUDED.artist_name, EXCLUDED.norm_artist, COALESCE(EXCLUDED.duration_ms, recordings.duration_ms),
+			       CASE WHEN array_length(EXCLUDED.isrcs, 1) > 0 THEN EXCLUDED.isrcs ELSE recordings.isrcs END,
+			       CASE WHEN array_length(EXCLUDED.genres, 1) > 0 THEN EXCLUDED.genres ELSE recordings.genres END)
+		`); err != nil {
+			return fmt.Errorf("upsert standalone recordings: %w", err)
+		}
+	}
+
+	if len(isrcs) > 0 {
+		if _, err := tx.Exec(ctx, `CREATE TEMP TABLE tmp_isrcs (LIKE recording_isrcs INCLUDING DEFAULTS) ON COMMIT DROP`); err != nil {
+			return err
+		}
+		rows := make([][]any, 0, len(isrcs))
+		for ir := range isrcs {
+			rows = append(rows, []any{ir.isrc, ir.recordingMBID})
+		}
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"tmp_isrcs"}, []string{"isrc", "recording_mbid"}, pgx.CopyFromRows(rows)); err != nil {
+			return fmt.Errorf("copy tmp_isrcs: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO recording_isrcs SELECT * FROM tmp_isrcs
+			ON CONFLICT (isrc, recording_mbid) DO NOTHING
+		`); err != nil {
+			return fmt.Errorf("upsert recording_isrcs: %w", err)
+		}
+	}
+
+	if err := upsertEntityArtistsTx(ctx, tx, entityArtists); err != nil {
+		return err
+	}
+	if err := upsertCreditsTx(ctx, tx, credits); err != nil {
+		return err
+	}
+	if err := upsertRecordingWorksTx(ctx, tx, works); err != nil {
+		return err
+	}
+	if err := upsertRecordingRelationsTx(ctx, tx, recRels); err != nil {
+		return err
+	}
+	if err := upsertEntityPlacesTx(ctx, tx, places); err != nil {
+		return err
+	}
+	if err := upsertRecordingTagsTx(ctx, tx, recTags); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (imp *MusicBrainzImporter) flushArtistBatch(
+	ctx context.Context,
+	artists map[string]artistRow,
+	details map[string]artistDetailRow,
+	rels map[artistRelKey]artistRelationRow,
+) error {
 	tx, err := imp.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -1014,8 +1337,17 @@ func (imp *MusicBrainzImporter) flushArtistBatch(ctx context.Context, artists ma
 			norm_name = EXCLUDED.norm_name,
 			aliases   = EXCLUDED.aliases,
 			genres    = EXCLUDED.genres
+		WHERE (artists.name, artists.norm_name, artists.aliases, artists.genres)
+		IS DISTINCT FROM
+		      (EXCLUDED.name, EXCLUDED.norm_name, EXCLUDED.aliases, EXCLUDED.genres)
 	`); err != nil {
 		return fmt.Errorf("upsert artists: %w", err)
+	}
+	if err := upsertArtistDetailsTx(ctx, tx, details); err != nil {
+		return err
+	}
+	if err := upsertArtistRelationsTx(ctx, tx, rels); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

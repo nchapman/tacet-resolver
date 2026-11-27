@@ -33,6 +33,8 @@ type MusicBrainzSyncStats struct {
 	DumpVersion     string
 	Skipped         bool
 	Artists         int64
+	ReleaseGroups   int64
+	Works           int64
 	Releases        int64
 	Recordings      int64
 	BytesDownloaded int64
@@ -92,6 +94,8 @@ func (imp *MusicBrainzImporter) SyncLatestDump(ctx context.Context, opts MusicBr
 		dest   *int64
 	}{
 		{"artist.tar.xz", imp.ImportArtistsFile, &stats.Artists},
+		{"release-group.tar.xz", imp.ImportReleaseGroupsFile, &stats.ReleaseGroups},
+		{"work.tar.xz", imp.ImportWorksFile, &stats.Works},
 		{"release.tar.xz", imp.ImportReleasesFile, &stats.Releases},
 		{"recording.tar.xz", imp.ImportStandaloneRecordingsFile, &stats.Recordings},
 	}
@@ -116,7 +120,12 @@ func (imp *MusicBrainzImporter) SyncLatestDump(ctx context.Context, opts MusicBr
 	}
 
 	imp.logger.Info("running VACUUM (ANALYZE) on catalog tables")
-	for _, tbl := range []string{"artists", "releases", "recordings", "tracks", "recording_isrcs"} {
+	for _, tbl := range []string{
+		"artists", "releases", "recordings", "tracks", "recording_isrcs",
+		"release_groups", "works", "artist_details", "release_details",
+		"entity_artists", "credits", "artist_relations", "release_labels",
+		"recording_works", "recording_relations", "entity_places", "recording_tags",
+	} {
 		if _, err := imp.pool.Exec(ctx, "VACUUM (ANALYZE) "+tbl); err != nil {
 			return stats, fmt.Errorf("vacuum analyze %s: %w", tbl, err)
 		}

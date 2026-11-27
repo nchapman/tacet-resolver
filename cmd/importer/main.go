@@ -58,14 +58,16 @@ func main() {
 		fs := flag.NewFlagSet("mb", flag.ExitOnError)
 		releasePath := fs.String("release", "", "Path to MusicBrainz release.tar.xz (or .jsonl)")
 		artistPath := fs.String("artist", "", "Optional path to MusicBrainz artist.tar.xz (or .jsonl)")
+		releaseGroupPath := fs.String("release-group", "", "Optional path to MusicBrainz release-group.tar.xz (or .jsonl)")
+		workPath := fs.String("work", "", "Optional path to MusicBrainz work.tar.xz (or .jsonl)")
 		recordingPath := fs.String("recording", "", "Optional path to MusicBrainz recording.tar.xz (standalone recordings)")
 		batchSize := fs.Int("batch-size", 2500, "Releases per Postgres COPY batch")
 		workers := fs.Int("workers", 0, "Parallel JSON parsing workers (0 = auto)")
 		bulk := fs.Bool("bulk", false, "Drop secondary/GIN indexes before import and rebuild + ANALYZE after")
 		_ = fs.Parse(args)
 
-		if *releasePath == "" && *artistPath == "" && *recordingPath == "" {
-			fmt.Fprintln(os.Stderr, "at least one of --release, --artist, or --recording is required")
+		if *releasePath == "" && *artistPath == "" && *releaseGroupPath == "" && *workPath == "" && *recordingPath == "" {
+			fmt.Fprintln(os.Stderr, "at least one of --artist, --release-group, --work, --release, or --recording is required")
 			os.Exit(2)
 		}
 		if err := db.Migrate(ctx, pool); err != nil {
@@ -89,6 +91,18 @@ func main() {
 		if importErr == nil && *artistPath != "" {
 			if _, err := mbImp.ImportArtistsFile(ctx, *artistPath); err != nil {
 				logger.Error("artist import failed", "error", err)
+				importErr = err
+			}
+		}
+		if importErr == nil && *releaseGroupPath != "" {
+			if _, err := mbImp.ImportReleaseGroupsFile(ctx, *releaseGroupPath); err != nil {
+				logger.Error("release group import failed", "error", err)
+				importErr = err
+			}
+		}
+		if importErr == nil && *workPath != "" {
+			if _, err := mbImp.ImportWorksFile(ctx, *workPath); err != nil {
+				logger.Error("work import failed", "error", err)
 				importErr = err
 			}
 		}
@@ -286,6 +300,8 @@ func main() {
 			"version", stats.DumpVersion,
 			"skipped", stats.Skipped,
 			"artists", stats.Artists,
+			"release_groups", stats.ReleaseGroups,
+			"works", stats.Works,
 			"releases", stats.Releases,
 			"recordings", stats.Recordings,
 			"downloaded_mb", fmt.Sprintf("%.1f", float64(stats.BytesDownloaded)/(1024*1024)),
