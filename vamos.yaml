@@ -4,36 +4,23 @@ services:
   db:
     image: postgres:17-alpine
     update: manual
-    command:
-      - postgres
-      - -c
-      - shared_buffers=8GB
-      - -c
-      - effective_cache_size=64GB
-      - -c
-      - work_mem=32MB
-      - -c
-      - maintenance_work_mem=2GB
-      - -c
-      - max_parallel_maintenance_workers=8
-      - -c
-      - max_wal_size=8GB
-      - -c
-      - checkpoint_completion_target=0.9
-      - -c
-      - random_page_cost=1.1
-      - -c
-      - effective_io_concurrency=200
-      - -c
-      - dynamic_shared_memory_type=mmap
-      - -c
-      - jit=off
-      - -c
-      - shared_preload_libraries=pg_stat_statements
-      - -c
-      - track_io_timing=on
-      - -c
-      - log_min_duration_statement=250
+    command: [
+      "postgres",
+      "-c", "shared_buffers=8GB",
+      "-c", "effective_cache_size=64GB",
+      "-c", "work_mem=32MB",
+      "-c", "maintenance_work_mem=2GB",
+      "-c", "max_parallel_maintenance_workers=8",
+      "-c", "max_wal_size=8GB",
+      "-c", "checkpoint_completion_target=0.9",
+      "-c", "random_page_cost=1.1",
+      "-c", "effective_io_concurrency=200",
+      "-c", "dynamic_shared_memory_type=mmap",
+      "-c", "jit=off",
+      "-c", "shared_preload_libraries=pg_stat_statements",
+      "-c", "track_io_timing=on",
+      "-c", "log_min_duration_statement=250"
+    ]
     env:
       POSTGRES_DB: tacet_resolver
       POSTGRES_USER: tacet
