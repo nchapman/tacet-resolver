@@ -1,6 +1,7 @@
 package api
 
 import (
+	"math"
 	"net/http"
 
 	"github.com/go-chi/chi/v5/middleware"
@@ -10,24 +11,24 @@ import (
 // --- Snake-case MusicBrainz-terminology wire types for /v1/resolve/release & /v1/resolve/recordings ---
 
 type recordingResolveInput struct {
-	Index         int      `json:"index"`
-	Disc          *int     `json:"disc,omitempty"`
-	Track         *int     `json:"track,omitempty"`
-	Title         string   `json:"title,omitempty"`
-	Artist        string   `json:"artist,omitempty"`
-	Release       string   `json:"release,omitempty"`
-	Year          *int     `json:"year,omitempty"`
-	DurationSec   *float64 `json:"duration_sec,omitempty"`
-	ISRC          string   `json:"isrc,omitempty"`
-	RecordingMBID string   `json:"recording_mbid,omitempty"`
-	Fingerprint   string   `json:"fingerprint,omitempty"`
+	Index         int    `json:"index"`
+	Disc          *int   `json:"disc,omitempty"`
+	Track         *int   `json:"track,omitempty"`
+	Title         string `json:"title,omitempty"`
+	ArtistName    string `json:"artist_name,omitempty"`
+	Release       string `json:"release,omitempty"`
+	Year          *int   `json:"year,omitempty"`
+	DurationMs    *int   `json:"duration_ms,omitempty"`
+	ISRC          string `json:"isrc,omitempty"`
+	RecordingMBID string `json:"recording_mbid,omitempty"`
+	Fingerprint   string `json:"fingerprint,omitempty"`
 }
 
 type releaseResolveRequest struct {
-	Artist      string                  `json:"artist,omitempty"`
+	ArtistName  string                  `json:"artist_name,omitempty"`
 	Title       string                  `json:"title,omitempty"`
 	Year        *int                    `json:"year,omitempty"`
-	UPC         string                  `json:"upc,omitempty"`
+	Barcode     string                  `json:"barcode,omitempty"`
 	ReleaseMBID string                  `json:"release_mbid,omitempty"`
 	Recordings  []recordingResolveInput `json:"recordings"`
 }
@@ -37,9 +38,9 @@ type resolvedReleaseDTO struct {
 	ReleaseGroupMBID string   `json:"release_group_mbid,omitempty"`
 	ArtistMBID       string   `json:"artist_mbid,omitempty"`
 	Title            string   `json:"title"`
-	Artist           string   `json:"artist"`
+	ArtistName       string   `json:"artist_name"`
 	Year             *int     `json:"year,omitempty"`
-	UPC              string   `json:"upc,omitempty"`
+	Barcode          string   `json:"barcode,omitempty"`
 	Genres           []string `json:"genres,omitempty"`
 }
 
@@ -54,8 +55,8 @@ type resolvedRecordingDTO struct {
 	ReleaseGroupMBID string                 `json:"release_group_mbid,omitempty"`
 	ISRC             string                 `json:"isrc,omitempty"`
 	Title            string                 `json:"title,omitempty"`
-	Artist           string                 `json:"artist,omitempty"`
-	DurationSec      *float64               `json:"duration_sec,omitempty"`
+	ArtistName       string                 `json:"artist_name,omitempty"`
+	DurationMs       *int                   `json:"duration_ms,omitempty"`
 	Genres           []string               `json:"genres,omitempty"`
 }
 
@@ -79,15 +80,20 @@ type recordingBatchResolveResponse struct {
 func toTrackInputs(in []recordingResolveInput) []resolver.TrackInput {
 	out := make([]resolver.TrackInput, len(in))
 	for i, r := range in {
+		var durSec *float64
+		if r.DurationMs != nil {
+			sec := float64(*r.DurationMs) / 1000.0
+			durSec = &sec
+		}
 		out[i] = resolver.TrackInput{
 			Index:         r.Index,
 			Disc:          r.Disc,
 			Track:         r.Track,
 			Title:         r.Title,
-			Artist:        r.Artist,
+			Artist:        r.ArtistName,
 			Album:         r.Release,
 			Year:          r.Year,
-			DurationSec:   r.DurationSec,
+			DurationSec:   durSec,
 			ISRC:          r.ISRC,
 			RecordingMBID: r.RecordingMBID,
 			Fingerprint:   r.Fingerprint,
@@ -99,6 +105,11 @@ func toTrackInputs(in []recordingResolveInput) []resolver.TrackInput {
 func toResolvedRecordings(in []resolver.ResolvedTrack) []resolvedRecordingDTO {
 	out := make([]resolvedRecordingDTO, len(in))
 	for i, t := range in {
+		var durMs *int
+		if t.DurationSec != nil {
+			ms := int(math.Round(*t.DurationSec * 1000.0))
+			durMs = &ms
+		}
 		out[i] = resolvedRecordingDTO{
 			Index:            t.Index,
 			Matched:          t.Matched,
@@ -110,8 +121,8 @@ func toResolvedRecordings(in []resolver.ResolvedTrack) []resolvedRecordingDTO {
 			ReleaseGroupMBID: t.ReleaseGroupMBID,
 			ISRC:             t.ISRC,
 			Title:            t.Title,
-			Artist:           t.Artist,
-			DurationSec:      t.DurationSec,
+			ArtistName:       t.Artist,
+			DurationMs:       durMs,
 			Genres:           t.Genres,
 		}
 	}
@@ -125,10 +136,10 @@ func (s *Server) handleResolveRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := resolver.AlbumResolveRequest{
-		Artist:      wireReq.Artist,
+		Artist:      wireReq.ArtistName,
 		Album:       wireReq.Title,
 		Year:        wireReq.Year,
-		UPC:         wireReq.UPC,
+		UPC:         wireReq.Barcode,
 		ReleaseMBID: wireReq.ReleaseMBID,
 		Tracks:      toTrackInputs(wireReq.Recordings),
 	}
@@ -164,9 +175,9 @@ func (s *Server) handleResolveRelease(w http.ResponseWriter, r *http.Request) {
 			ReleaseGroupMBID: resp.Album.ReleaseGroupMBID,
 			ArtistMBID:       resp.Album.ArtistMBID,
 			Title:            resp.Album.Title,
-			Artist:           resp.Album.Artist,
+			ArtistName:       resp.Album.Artist,
 			Year:             resp.Album.Year,
-			UPC:              resp.Album.UPC,
+			Barcode:          resp.Album.UPC,
 			Genres:           resp.Album.Genres,
 		}
 	}

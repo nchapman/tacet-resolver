@@ -32,6 +32,7 @@ func (c *captureResolver) ResolveAlbum(_ context.Context, req resolver.AlbumReso
 			Title:            "OK Computer",
 			Artist:           "Radiohead",
 			Year:             &yr,
+			UPC:              "634904078126",
 			Genres:           []string{"alternative rock"},
 		},
 		Tracks: []resolver.ResolvedTrack{{
@@ -77,12 +78,13 @@ func TestResolveReleaseAndRecordings_SnakeCase(t *testing.T) {
 
 	// POST /v1/resolve/release
 	body := `{
-		"artist": "Radiohead",
+		"artist_name": "Radiohead",
 		"title": "OK Computer",
 		"year": 1997,
+		"barcode": "634904078126",
 		"release_mbid": "0c324f3a-dcbb-4f09-b33a-c03c676b4044",
 		"recordings": [
-			{"index": 0, "title": "Airbag", "duration_sec": 284.0, "recording_mbid": "9f9cf187-d6f9-437f-9d98-d59cdbd52757"}
+			{"index": 0, "title": "Airbag", "duration_ms": 284000, "recording_mbid": "9f9cf187-d6f9-437f-9d98-d59cdbd52757"}
 		]
 	}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/resolve/release", bytes.NewBufferString(body))
@@ -94,18 +96,21 @@ func TestResolveReleaseAndRecordings_SnakeCase(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/resolve/release expected 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
-	if stub.lastAlbumReq.Album != "OK Computer" || stub.lastAlbumReq.ReleaseMBID != "0c324f3a-dcbb-4f09-b33a-c03c676b4044" {
+	if stub.lastAlbumReq.Artist != "Radiohead" || stub.lastAlbumReq.Album != "OK Computer" || stub.lastAlbumReq.UPC != "634904078126" || stub.lastAlbumReq.ReleaseMBID != "0c324f3a-dcbb-4f09-b33a-c03c676b4044" {
 		t.Fatalf("request mapping mismatch: %+v", stub.lastAlbumReq)
 	}
+	if stub.lastAlbumReq.Tracks[0].DurationSec == nil || *stub.lastAlbumReq.Tracks[0].DurationSec != 284.0 {
+		t.Fatalf("expected duration_ms 284000 -> 284.0s, got %v", stub.lastAlbumReq.Tracks[0].DurationSec)
+	}
 	raw := rec.Body.String()
-	for _, want := range []string{`"matched_by"`, `"release_mbid"`, `"release_group_mbid"`, `"artist_mbid"`, `"recording_mbid"`, `"duration_sec"`, `"unmatched_indices"`, `"release"`, `"recordings"`} {
+	for _, want := range []string{`"matched_by"`, `"release_mbid"`, `"release_group_mbid"`, `"artist_mbid"`, `"artist_name"`, `"barcode"`, `"recording_mbid"`, `"duration_ms":284000`, `"unmatched_indices"`, `"release"`, `"recordings"`} {
 		if !strings.Contains(raw, want) {
-			t.Errorf("expected snake_case key %s in response: %s", want, raw)
+			t.Errorf("expected MB-native snake_case key %s in response: %s", want, raw)
 		}
 	}
-	for _, forbidden := range []string{`"matchedBy"`, `"releaseMbid"`, `"releaseGroupMbid"`, `"recordingMbid"`, `"durationSec"`, `"unmatchedIndices"`} {
+	for _, forbidden := range []string{`"matchedBy"`, `"releaseMbid"`, `"releaseGroupMbid"`, `"recordingMbid"`, `"durationSec"`, `"duration_sec"`, `"unmatchedIndices"`, `"upc"`, `"artist":`} {
 		if strings.Contains(raw, forbidden) {
-			t.Errorf("unexpected camelCase key %s in response: %s", forbidden, raw)
+			t.Errorf("unexpected legacy key %s in response: %s", forbidden, raw)
 		}
 	}
 	if rec.Header().Get("Deprecation") != "" {
@@ -113,7 +118,7 @@ func TestResolveReleaseAndRecordings_SnakeCase(t *testing.T) {
 	}
 
 	// POST /v1/resolve/recordings
-	recBody := `{"recordings": [{"index": 0, "title": "Paranoid Android", "artist": "Radiohead", "release": "OK Computer", "duration_sec": 383.0}]}`
+	recBody := `{"recordings": [{"index": 0, "title": "Paranoid Android", "artist_name": "Radiohead", "release": "OK Computer", "duration_ms": 383000}]}`
 	req = httptest.NewRequest(http.MethodPost, "/v1/resolve/recordings", bytes.NewBufferString(recBody))
 	req.Header.Set("Authorization", "Bearer k")
 	req.Header.Set("Content-Type", "application/json")

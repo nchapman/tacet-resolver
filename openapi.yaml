@@ -1,20 +1,25 @@
 openapi: 3.1.0
 info:
   title: Tacet Metadata Resolver API
-  version: 1.0.0
+  version: 1.1.0
   description: >
-    Resolves local audio albums and tracks to canonical MusicBrainz IDs,
-    ISRCs, and genres using any combination of metadata, UPC/barcodes,
-    ISRCs, and optional Chromaprint (`fpcalc`) fingerprints.
+    Self-hosted MusicBrainz + Chromaprint resolution, liner-notes, and
+    recommender graph API. Canonical v1 endpoints use MusicBrainz terminology
+    (`release`, `release-groups`, `recordings`, `artists`, `labels`, `works`)
+    and `snake_case` JSON fields.
 
 servers:
   - url: http://localhost:8080
+
+security:
+  - bearerAuth: []
 
 paths:
   /v1/health:
     get:
       summary: Liveness health check
       operationId: getHealth
+      security: []
       responses:
         "200":
           description: Service process is alive
@@ -34,6 +39,7 @@ paths:
     get:
       summary: Readiness health check (verifies Postgres connectivity)
       operationId: getReadiness
+      security: []
       responses:
         "200":
           description: Service is ready to handle traffic
@@ -55,16 +61,273 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /v1/resolve/release:
+    post:
+      summary: Resolve a release and all of its recordings
+      operationId: resolveRelease
+      description: >
+        Resolves a local album/release to a MusicBrainz Release (and parent
+        Release Group) and aligns each input recording to its Recording MBID.
+        Always returns HTTP 200 for valid requests; if no release matches above
+        threshold, returns `matched: false`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReleaseResolveRequest"
+      responses:
+        "200":
+          description: Release resolution result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseResolveResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /v1/resolve/recordings:
+    post:
+      summary: Resolve a batch of standalone recordings
+      operationId: resolveRecordings
+      description: >
+        Resolves up to 50 independent recordings (singles, compilations, or
+        `unmatched_indices` from `/v1/resolve/release`). Results are returned
+        1-to-1 aligned with the input `recordings` array by `index`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecordingBatchResolveRequest"
+      responses:
+        "200":
+          description: Recording batch resolution result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordingBatchResolveResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /v1/artists/{mbid}:
+    get:
+      summary: Get artist profile, relations, links, and release groups
+      operationId: getArtist
+      parameters:
+        - $ref: "#/components/parameters/MbidPath"
+      responses:
+        "200":
+          description: Artist detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtistDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /v1/artists/{mbid}/credits:
+    get:
+      summary: List reverse credits for an artist (production, composition, etc.)
+      operationId: getArtistCredits
+      parameters:
+        - $ref: "#/components/parameters/MbidPath"
+        - name: role_group
+          in: query
+          schema:
+            type: string
+            enum: [production, composition, performance, engineering, visual_admin]
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/OffsetQuery"
+      responses:
+        "200":
+          description: Paginated artist credits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtistCreditsPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /v1/release-groups/{mbid}:
+    get:
+      summary: Get canonical release group (album) detail, ratings, tags, labels, and releases
+      operationId: getReleaseGroup
+      parameters:
+        - $ref: "#/components/parameters/MbidPath"
+      responses:
+        "200":
+          description: Release group detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseGroupDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /v1/releases/{mbid}:
+    get:
+      summary: Get release pressing details, labels, credits, studios, and tracklist
+      operationId: getRelease
+      parameters:
+        - $ref: "#/components/parameters/MbidPath"
+      responses:
+        "200":
+          description: Release detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /v1/recordings/{mbid}:
+    get:
+      summary: Get recording liner notes, credits, linked works, studios, and sample/remix lineage
+      operationId: getRecording
+      parameters:
+        - $ref: "#/components/parameters/MbidPath"
+      responses:
+        "200":
+          description: Recording detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordingDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /v1/labels/{mbid}/release-groups:
+    get:
+      summary: List deduplicated release groups published by a label
+      operationId: getLabelReleaseGroups
+      parameters:
+        - $ref: "#/components/parameters/MbidPath"
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/OffsetQuery"
+      responses:
+        "200":
+          description: Paginated label release groups
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LabelReleaseGroupsPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /v1/works/{mbid}/recordings:
+    get:
+      summary: Get composition metadata, songwriter credits, and recordings (including covers/live)
+      operationId: getWorkRecordings
+      parameters:
+        - $ref: "#/components/parameters/MbidPath"
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/OffsetQuery"
+      responses:
+        "200":
+          description: Work detail with paginated recordings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkRecordingsDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
   /v1/resolve/album:
     post:
-      summary: Resolve an album and all of its tracks
+      deprecated: true
+      summary: "[Deprecated] Resolve an album and all of its tracks (use /v1/resolve/release)"
       operationId: resolveAlbum
       description: >
-        Resolves an album to a single MusicBrainz Release and aligns each
-        input track to its Recording MBID. Clients may attach `fingerprint`
-        to 0, 1 (recommended anchor track for disambiguation), or N tracks.
-        Always returns HTTP 200 for valid requests; if no release matches
-        above threshold, returns `matched: false`.
+        Deprecated camelCase endpoint kept for backwards compatibility.
+        Use `POST /v1/resolve/release` instead. Responses include
+        `Deprecation: true` and `Link: </v1/resolve/release>; rel="successor-version"`.
       requestBody:
         required: true
         content:
@@ -93,12 +356,13 @@ paths:
 
   /v1/resolve/tracks:
     post:
-      summary: Resolve a batch of standalone tracks
+      deprecated: true
+      summary: "[Deprecated] Resolve a batch of standalone tracks (use /v1/resolve/recordings)"
       operationId: resolveTracks
       description: >
-        Resolves up to 50 independent tracks (singles, compilations, or
-        `unmatchedIndices` from `/v1/resolve/album`). Results are returned
-        1-to-1 aligned with the input `tracks` array by `index`.
+        Deprecated camelCase endpoint kept for backwards compatibility.
+        Use `POST /v1/resolve/recordings` instead. Responses include
+        `Deprecation: true` and `Link: </v1/resolve/recordings>; rel="successor-version"`.
       requestBody:
         required: true
         content:
@@ -126,6 +390,36 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
 
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    MbidPath:
+      name: mbid
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    LimitQuery:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    OffsetQuery:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 100000
+        default: 0
+
   schemas:
     MatchSource:
       type: string
@@ -136,6 +430,726 @@ components:
         - fingerprint
         - metadata
 
+    # --- Canonical snake_case resolution schemas ---
+
+    RecordingResolveInput:
+      type: object
+      required: [index]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        disc:
+          type: integer
+          minimum: 1
+        track:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+        artist_name:
+          type: string
+        release:
+          type: string
+          description: Release/album title (used primarily in `/v1/resolve/recordings`).
+        year:
+          type: integer
+        duration_ms:
+          type: integer
+          minimum: 0
+        isrc:
+          type: string
+        recording_mbid:
+          type: string
+          format: uuid
+        fingerprint:
+          type: string
+
+    ReleaseResolveRequest:
+      type: object
+      required: [recordings]
+      properties:
+        artist_name:
+          type: string
+        title:
+          type: string
+        year:
+          type: integer
+        barcode:
+          type: string
+          description: Release barcode (UPC / EAN).
+        release_mbid:
+          type: string
+          format: uuid
+        recordings:
+          type: array
+          minItems: 1
+          maxItems: 250
+          items:
+            $ref: "#/components/schemas/RecordingResolveInput"
+
+    ResolvedRelease:
+      type: object
+      required: [release_mbid, title, artist_name]
+      properties:
+        release_mbid:
+          type: string
+          format: uuid
+        release_group_mbid:
+          type: string
+          format: uuid
+        artist_mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        year:
+          type: integer
+        barcode:
+          type: string
+        genres:
+          type: array
+          items:
+            type: string
+
+    ResolvedRecording:
+      type: object
+      required: [index, matched, confidence]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        matched:
+          type: boolean
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        matched_by:
+          type: array
+          items:
+            $ref: "#/components/schemas/MatchSource"
+        recording_mbid:
+          type: string
+          format: uuid
+        artist_mbid:
+          type: string
+          format: uuid
+        release_mbid:
+          type: string
+          format: uuid
+        release_group_mbid:
+          type: string
+          format: uuid
+        isrc:
+          type: string
+        title:
+          type: string
+        artist_name:
+          type: string
+        duration_ms:
+          type: integer
+        genres:
+          type: array
+          items:
+            type: string
+
+    ReleaseResolveResponse:
+      type: object
+      required: [matched, confidence, recordings, unmatched_indices]
+      properties:
+        matched:
+          type: boolean
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        matched_by:
+          type: array
+          items:
+            $ref: "#/components/schemas/MatchSource"
+        release:
+          $ref: "#/components/schemas/ResolvedRelease"
+        recordings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResolvedRecording"
+        unmatched_indices:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+
+    RecordingBatchResolveRequest:
+      type: object
+      required: [recordings]
+      properties:
+        recordings:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/RecordingResolveInput"
+
+    RecordingBatchResolveResponse:
+      type: object
+      required: [recordings]
+      properties:
+        recordings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResolvedRecording"
+
+    # --- Catalog & graph schemas ---
+
+    EntityArtistCredit:
+      type: object
+      required: [position, artist_mbid, artist_name]
+      properties:
+        position:
+          type: integer
+        artist_mbid:
+          type: string
+          format: uuid
+        artist_name:
+          type: string
+        join_phrase:
+          type: string
+
+    CreditEntry:
+      type: object
+      required: [artist_mbid, artist_name, role_group, role]
+      properties:
+        artist_mbid:
+          type: string
+          format: uuid
+        artist_name:
+          type: string
+        role_group:
+          type: string
+          enum: [production, composition, performance, engineering, visual_admin]
+        role:
+          type: string
+        attributes:
+          type: array
+          items:
+            type: string
+        source:
+          type: string
+          enum: [recording, release, work]
+
+    PlaceCredit:
+      type: object
+      required: [place_mbid, place_name, relation_type]
+      properties:
+        place_mbid:
+          type: string
+          format: uuid
+        place_name:
+          type: string
+        place_type:
+          type: string
+        area_name:
+          type: string
+        relation_type:
+          type: string
+        begin_year:
+          type: integer
+        end_year:
+          type: integer
+
+    ArtistRelationEntry:
+      type: object
+      required: [direction, artist_mbid, artist_name, relation_type]
+      properties:
+        direction:
+          type: string
+          enum: [outgoing, incoming]
+        artist_mbid:
+          type: string
+          format: uuid
+        artist_name:
+          type: string
+        relation_type:
+          type: string
+        attributes:
+          type: array
+          items:
+            type: string
+        begin_year:
+          type: integer
+        end_year:
+          type: integer
+
+    ReleaseGroupSummary:
+      type: object
+      required: [mbid, title, artist_name]
+      properties:
+        mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        primary_type:
+          type: string
+        secondary_types:
+          type: array
+          items:
+            type: string
+        first_release_year:
+          type: integer
+        rating:
+          type: number
+        rating_votes:
+          type: integer
+
+    ArtistDetail:
+      type: object
+      required: [mbid, name, ended]
+      properties:
+        mbid:
+          type: string
+          format: uuid
+        name:
+          type: string
+        aliases:
+          type: array
+          items:
+            type: string
+        type:
+          type: string
+        gender:
+          type: string
+        country:
+          type: string
+        area_name:
+          type: string
+        begin_area_name:
+          type: string
+        begin_year:
+          type: integer
+        end_year:
+          type: integer
+        ended:
+          type: boolean
+        disambiguation:
+          type: string
+        genres:
+          type: object
+          additionalProperties:
+            type: integer
+        tags:
+          type: object
+          additionalProperties:
+            type: integer
+        links:
+          type: object
+          additionalProperties:
+            type: string
+        relations:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArtistRelationEntry"
+        release_groups:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReleaseGroupSummary"
+
+    ArtistCreditItem:
+      type: object
+      required: [entity_type, entity_mbid, role_group, role]
+      properties:
+        entity_type:
+          type: string
+          enum: [recording, release, work]
+        entity_mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        year:
+          type: integer
+        role_group:
+          type: string
+        role:
+          type: string
+        attributes:
+          type: array
+          items:
+            type: string
+
+    ArtistCreditsPage:
+      type: object
+      required: [artist_mbid, limit, offset, items]
+      properties:
+        artist_mbid:
+          type: string
+          format: uuid
+        role_group:
+          type: string
+        limit:
+          type: integer
+        offset:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArtistCreditItem"
+
+    LabelEntry:
+      type: object
+      required: [label_mbid, label_name]
+      properties:
+        label_mbid:
+          type: string
+          format: uuid
+        label_name:
+          type: string
+        catalog_number:
+          type: string
+
+    ReleaseSummary:
+      type: object
+      required: [mbid, title, track_count]
+      properties:
+        mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        release_date:
+          type: string
+        country:
+          type: string
+        formats:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+        track_count:
+          type: integer
+        disambiguation:
+          type: string
+
+    ReleaseGroupDetail:
+      type: object
+      required: [mbid, title, artist_name]
+      properties:
+        mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        primary_artist_mbid:
+          type: string
+          format: uuid
+        artists:
+          type: array
+          items:
+            $ref: "#/components/schemas/EntityArtistCredit"
+        primary_type:
+          type: string
+        secondary_types:
+          type: array
+          items:
+            type: string
+        first_release_year:
+          type: integer
+        disambiguation:
+          type: string
+        rating:
+          type: number
+        rating_votes:
+          type: integer
+        genres:
+          type: object
+          additionalProperties:
+            type: integer
+        tags:
+          type: object
+          additionalProperties:
+            type: integer
+        links:
+          type: object
+          additionalProperties:
+            type: string
+        labels:
+          type: array
+          items:
+            $ref: "#/components/schemas/LabelEntry"
+        releases:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReleaseSummary"
+
+    ReleaseTrackEntry:
+      type: object
+      required: [disc_num, track_num, recording_mbid, title, artist_name]
+      properties:
+        disc_num:
+          type: integer
+        track_num:
+          type: integer
+        recording_mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        duration_ms:
+          type: integer
+
+    ReleaseDetail:
+      type: object
+      required: [mbid, title, artist_name]
+      properties:
+        mbid:
+          type: string
+          format: uuid
+        release_group_mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        artists:
+          type: array
+          items:
+            $ref: "#/components/schemas/EntityArtistCredit"
+        release_date:
+          type: string
+        year:
+          type: integer
+        country:
+          type: string
+        barcode:
+          type: string
+        status:
+          type: string
+        formats:
+          type: array
+          items:
+            type: string
+        disambiguation:
+          type: string
+        links:
+          type: object
+          additionalProperties:
+            type: string
+        labels:
+          type: array
+          items:
+            $ref: "#/components/schemas/LabelEntry"
+        credits:
+          type: array
+          items:
+            $ref: "#/components/schemas/CreditEntry"
+        places:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlaceCredit"
+        tracks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReleaseTrackEntry"
+
+    RecordingWorkEntry:
+      type: object
+      required: [work_mbid, title, is_cover, is_live, is_instrumental, is_medley]
+      properties:
+        work_mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        type:
+          type: string
+        languages:
+          type: array
+          items:
+            type: string
+        iswcs:
+          type: array
+          items:
+            type: string
+        is_cover:
+          type: boolean
+        is_live:
+          type: boolean
+        is_instrumental:
+          type: boolean
+        is_medley:
+          type: boolean
+        credits:
+          type: array
+          items:
+            $ref: "#/components/schemas/CreditEntry"
+
+    RecordingRelationEntry:
+      type: object
+      required: [direction, recording_mbid, relation_type]
+      properties:
+        direction:
+          type: string
+          enum: [outgoing, incoming]
+        recording_mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        relation_type:
+          type: string
+
+    RecordingDetail:
+      type: object
+      required: [mbid, title, artist_name]
+      properties:
+        mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        artist_mbid:
+          type: string
+          format: uuid
+        artists:
+          type: array
+          items:
+            $ref: "#/components/schemas/EntityArtistCredit"
+        duration_ms:
+          type: integer
+        primary_release_mbid:
+          type: string
+          format: uuid
+        primary_release_group_mbid:
+          type: string
+          format: uuid
+        primary_release_title:
+          type: string
+        primary_release_year:
+          type: integer
+        isrcs:
+          type: array
+          items:
+            type: string
+        genres:
+          type: object
+          additionalProperties:
+            type: integer
+        tags:
+          type: object
+          additionalProperties:
+            type: integer
+        credits:
+          type: array
+          items:
+            $ref: "#/components/schemas/CreditEntry"
+        works:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecordingWorkEntry"
+        relations:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecordingRelationEntry"
+        places:
+          type: array
+          items:
+            $ref: "#/components/schemas/PlaceCredit"
+
+    LabelReleaseGroupsPage:
+      type: object
+      required: [label_mbid, limit, offset, items]
+      properties:
+        label_mbid:
+          type: string
+          format: uuid
+        label_name:
+          type: string
+        limit:
+          type: integer
+        offset:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReleaseGroupSummary"
+
+    WorkRecordingItem:
+      type: object
+      required: [recording_mbid, title, artist_name, is_cover, is_live, is_instrumental, is_medley]
+      properties:
+        recording_mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        artist_name:
+          type: string
+        duration_ms:
+          type: integer
+        primary_release_year:
+          type: integer
+        is_cover:
+          type: boolean
+        is_live:
+          type: boolean
+        is_instrumental:
+          type: boolean
+        is_medley:
+          type: boolean
+
+    WorkRecordingsDetail:
+      type: object
+      required: [mbid, title, limit, offset, recordings]
+      properties:
+        mbid:
+          type: string
+          format: uuid
+        title:
+          type: string
+        type:
+          type: string
+        languages:
+          type: array
+          items:
+            type: string
+        iswcs:
+          type: array
+          items:
+            type: string
+        disambiguation:
+          type: string
+        credits:
+          type: array
+          items:
+            $ref: "#/components/schemas/CreditEntry"
+        limit:
+          type: integer
+        offset:
+          type: integer
+        recordings:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkRecordingItem"
+
+    # --- Deprecated camelCase schemas (/v1/resolve/album & /v1/resolve/tracks) ---
+
     TrackInput:
       type: object
       required: [index]
@@ -143,38 +1157,30 @@ components:
         index:
           type: integer
           minimum: 0
-          description: Caller-assigned 0-based position used to align response items.
         disc:
           type: integer
           minimum: 1
-          description: 1-based disc number.
         track:
           type: integer
           minimum: 1
-          description: 1-based track number within the disc.
         title:
           type: string
         artist:
           type: string
         album:
           type: string
-          description: Used primarily in `/v1/resolve/tracks`.
         year:
           type: integer
         durationSec:
           type: number
           minimum: 0
-          description: Track duration in seconds (float; matches `fpcalc` duration when fingerprinting).
         isrc:
           type: string
-          description: Existing ISRC tag if present (e.g. `USRB40300025`).
         recordingMbid:
           type: string
           format: uuid
-          description: Existing MusicBrainz Recording MBID tag if present, for validation and enrichment.
         fingerprint:
           type: string
-          description: Optional Chromaprint fingerprint string from `fpcalc -json`.
 
     AlbumResolveRequest:
       type: object
@@ -182,19 +1188,15 @@ components:
       properties:
         artist:
           type: string
-          description: Album artist name.
         album:
           type: string
-          description: Album title.
         year:
           type: integer
         upc:
           type: string
-          description: Barcode / UPC / EAN if present in file tags.
         releaseMbid:
           type: string
           format: uuid
-          description: Existing MusicBrainz Release MBID tag if present, for validation and enrichment.
         tracks:
           type: array
           minItems: 1
@@ -235,7 +1237,6 @@ components:
         index:
           type: integer
           minimum: 0
-          description: Matches `TrackInput.index`.
         matched:
           type: boolean
         confidence:
@@ -293,7 +1294,6 @@ components:
             $ref: "#/components/schemas/ResolvedTrack"
         unmatchedIndices:
           type: array
-          description: Input `index` values that could not be matched to the resolved release.
           items:
             type: integer
             minimum: 0
@@ -330,13 +1330,19 @@ components:
 
   responses:
     BadRequest:
-      description: Invalid request payload
+      description: Invalid request payload or parameters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Requested MusicBrainz entity was not found
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     TooManyRequests:
-      description: Upstream or service rate limit exceeded
+      description: Rate limit exceeded
       headers:
         Retry-After:
           schema:
@@ -347,7 +1353,7 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     Unauthorized:
-      description: Missing or invalid API key (when API_KEY is configured)
+      description: Missing or invalid API key
       content:
         application/json:
           schema:
@@ -359,7 +1365,7 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     GatewayTimeout:
-      description: Resolution exceeded server timeout
+      description: Request exceeded server timeout
       content:
         application/json:
           schema:
