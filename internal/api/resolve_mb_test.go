@@ -169,3 +169,20 @@ func TestDeprecatedResolveEndpoints_EmitDeprecationHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAPISpecEndpoint_Public(t *testing.T) {
+	srv := NewServer(&captureResolver{}, Config{APIKey: "secret"})
+	req := httptest.NewRequest(http.MethodGet, "/v1/openapi.yaml", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/openapi.yaml expected 200 without API key, got %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/yaml") {
+		t.Errorf("unexpected Content-Type: %q", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "openapi: 3.1.0") || !strings.Contains(rec.Body.String(), "/v1/resolve/release") {
+		t.Errorf("unexpected OpenAPI spec body prefix: %.120s", rec.Body.String())
+	}
+}

@@ -61,6 +61,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /v1/openapi.yaml:
+    get:
+      summary: Download the OpenAPI 3.1 specification (YAML)
+      operationId: getOpenAPISpec
+      security: []
+      responses:
+        "200":
+          description: OpenAPI 3.1 YAML specification
+          content:
+            application/yaml:
+              schema:
+                type: string
+
   /v1/resolve/release:
     post:
       summary: Resolve a release and all of its recordings

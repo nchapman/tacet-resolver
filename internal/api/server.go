@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/time/rate"
 
+	tacetresolver "github.com/nchapman/tacet-resolver"
 	"github.com/nchapman/tacet-resolver/internal/resolver"
 )
 
@@ -133,6 +134,7 @@ func NewServer(res Resolver, cfg Config) *Server {
 	r.Route("/v1", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
 		r.Get("/readyz", s.handleReadyz)
+		r.Get("/openapi.yaml", s.handleOpenAPISpec)
 
 		r.Group(func(r chi.Router) {
 			if s.apiKey != "" {
@@ -171,6 +173,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"status":  "ok",
 		"version": s.version,
 	})
+}
+
+func (s *Server) handleOpenAPISpec(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(tacetresolver.OpenAPISpec)
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
