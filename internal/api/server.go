@@ -141,6 +141,9 @@ func NewServer(res Resolver, cfg Config) *Server {
 			if s.rateRPS > 0 {
 				r.Use(s.rateLimitMiddleware)
 			}
+			r.Post("/resolve/release", s.handleResolveRelease)
+			r.Post("/resolve/recordings", s.handleResolveRecordings)
+			// Deprecated camelCase endpoints kept for backwards compatibility.
 			r.Post("/resolve/album", s.handleResolveAlbum)
 			r.Post("/resolve/tracks", s.handleResolveTracks)
 
@@ -187,6 +190,9 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResolveAlbum(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Deprecation", "true")
+	w.Header().Set("Link", `</v1/resolve/release>; rel="successor-version"`)
+
 	var req resolver.AlbumResolveRequest
 	if status, code, msg := decodeJSON(w, r, &req); status != 0 {
 		writeError(w, status, code, msg)
@@ -211,6 +217,9 @@ func (s *Server) handleResolveAlbum(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResolveTracks(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Deprecation", "true")
+	w.Header().Set("Link", `</v1/resolve/recordings>; rel="successor-version"`)
+
 	var req resolver.TrackBatchResolveRequest
 	if status, code, msg := decodeJSON(w, r, &req); status != 0 {
 		writeError(w, status, code, msg)

@@ -72,6 +72,12 @@ services:
       waf: false
       cache: false
       rate_limit:
+        - path: /v1/resolve/release
+          requests: 300
+          window: 1m
+        - path: /v1/resolve/recordings
+          requests: 120
+          window: 1m
         - path: /v1/resolve/album
           requests: 300
           window: 1m
